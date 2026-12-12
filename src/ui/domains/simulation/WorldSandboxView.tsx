@@ -1,12 +1,16 @@
 import {
   AlertTriangle,
+  Check,
   Clock,
   CloudFog,
+  Copy,
   Cpu,
   Eye,
   FastForward,
+  FileCode2,
   Loader2,
   Orbit,
+  Radar,
   Send,
   Sparkles,
   Square,
@@ -23,6 +27,7 @@ import type {
   SimulationVisibility,
   TimeSlot,
 } from '../../../types';
+import { FocusDrawer } from '../../components/FocusDrawer';
 import {
   SIM_JOB_STAGE_LABELS,
   SIM_MODE_LABELS,
@@ -72,18 +77,26 @@ export function WorldSandboxView({
   const graph = state.projectedGraph;
   const simJob = state.simulationJob;
   const simSettings = state.settings.simulation;
+  const injectionSnapshot =
+    state.lastSimulationInjection && state.lastSimulationInjection.chatId === state.chatId
+      ? state.lastSimulationInjection
+      : null;
 
-  // Time Leap panel state
+  // Time Leap FocusDrawer state
   const [leapOpen, setLeapOpen] = useState(false);
   const [leapDays, setLeapDays] = useState<string>('1');
   const [leapSlot, setLeapSlot] = useState<TimeSlot | ''>('');
   const [leapJump, setLeapJump] = useState('');
   const [leapAnchor, setLeapAnchor] = useState('');
   const [leapError, setLeapError] = useState<string | null>(null);
-  const [confirmResetSim, setConfirmResetSim] = useState(false);
-  const [resettingSim, setResettingSim] = useState(false);
 
-  // Director Seed composer state
+  // Injection Preview FocusDrawer state
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [copiedPreview, setCopiedPreview] = useState(false);
+
+  // Director Seed FocusDrawer state
+  const [seedDrawerOpen, setSeedDrawerOpen] = useState(false);
   const [seedText, setSeedText] = useState('');
   const [seedVisibility, setSeedVisibility] = useState<SimulationVisibility>('latent');
   const [seedEntityIds, setSeedEntityIds] = useState<string[]>([]);
@@ -92,29 +105,74 @@ export function WorldSandboxView({
   const [cancellingSeedId, setCancellingSeedId] = useState<string | null>(null);
   const [seedError, setSeedError] = useState<string | null>(null);
 
+  // Lightweight reset confirmation state
+  const [confirmResetSim, setConfirmResetSim] = useState(false);
+  const [resettingSim, setResettingSim] = useState(false);
+
+  const activeBranchSignature = useMemo(() => {
+    if (!state.chatId) return '';
+    const chroniclePath = state.chronicle
+      .map((item) => `${item.floorId}:${item.swipeId}`)
+      .join('|');
+    const simPath =
+      sim && sim.chatId === state.chatId
+        ? sim.activeFloorSwipes
+            .map((s) => `${s.floorId}:${s.swipeId}:${s.proseHash ?? ''}`)
+            .join('|')
+        : '';
+    return `${state.chatId}::${chroniclePath}::${simPath}`;
+  }, [state.chatId, state.chronicle, sim?.chatId, sim?.activeFloorSwipes]);
+
   const chatIdRef = useRef(state.chatId);
   chatIdRef.current = state.chatId;
+  const branchSignatureRef = useRef(activeBranchSignature);
+  branchSignatureRef.current = activeBranchSignature;
   const seedTextRef = useRef(seedText);
   seedTextRef.current = seedText;
   const seedEntityIdsRef = useRef(seedEntityIds);
   seedEntityIdsRef.current = seedEntityIds;
   const seedSubmitSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
 
   const simAvail = getSimulationRunAvailability(state);
   const timeProgressionEnabled = simSettings.modules.timeProgression;
 
+  // Reset drawers, drafts & async sequence guards on chat or Swipe/branch switch
   useEffect(() => {
     seedSubmitSeqRef.current += 1;
+    previewSeqRef.current += 1;
     setSubmittingSeed(false);
     setCancellingSeedId(null);
     setLeapOpen(false);
+    setLeapDays('1');
+    setLeapSlot('');
+    setLeapJump('');
+    setLeapAnchor('');
     setLeapError(null);
+    setPreviewOpen(false);
+    setPreviewing(false);
+    setCopiedPreview(false);
+    setSeedDrawerOpen(false);
     setConfirmResetSim(false);
     setSeedText('');
+    setSeedVisibility('latent');
     setSeedEntityIds([]);
     setSeedEntityPick('');
     setSeedError(null);
-  }, [state.chatId]);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [activeBranchSignature]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!timeProgressionEnabled || !simAvail.canRunSim) {
@@ -195,6 +253,11 @@ export function WorldSandboxView({
     );
   }, [sim?.directorSeeds]);
 
+  const pendingSeedCount = useMemo(
+    () => sortedSeeds.filter((s) => s.status === 'pending').length,
+    [sortedSeeds],
+  );
+
   const recentTicks = useMemo(() => {
     return [...(sim?.ticks ?? [])]
       .reverse()
@@ -215,6 +278,7 @@ export function WorldSandboxView({
         group: SimulationItemGroup;
         kind: string;
         item: SimulationItem;
+        projectedItem: SimulationItem;
         displayVisibility: SimulationVisibility;
       }>;
       hiddenLatentCount: number;
@@ -254,6 +318,7 @@ export function WorldSandboxView({
         group: SimulationItemGroup;
         kind: string;
         item: SimulationItem;
+        projectedItem: SimulationItem;
         displayVisibility: SimulationVisibility;
       }> = [];
       for (const entry of allItems) {
@@ -262,6 +327,7 @@ export function WorldSandboxView({
         if (perspective === 'god') {
           visibleItems.push({
             ...entry,
+            projectedItem: projected,
             displayVisibility: projected.visibility,
           });
         } else {
@@ -272,6 +338,7 @@ export function WorldSandboxView({
           }
           visibleItems.push({
             ...entry,
+            projectedItem: projected,
             displayVisibility: projected.visibility,
           });
         }
@@ -300,15 +367,20 @@ export function WorldSandboxView({
   const handleConfirmResetSim = async () => {
     if (!state.chatId || resettingSim) return;
     const startedChatId = state.chatId;
+    const startedBranchSig = activeBranchSignature;
     setResettingSim(true);
     try {
       await controller.resetCurrentChatSimulation();
-      if (chatIdRef.current === startedChatId) {
+      if (
+        chatIdRef.current === startedChatId &&
+        branchSignatureRef.current === startedBranchSig
+      ) {
         setConfirmResetSim(false);
       }
     } catch (err) {
       if (
         chatIdRef.current !== startedChatId ||
+        branchSignatureRef.current !== startedBranchSig ||
         (err instanceof DOMException && err.name === 'AbortError')
       ) {
         return;
@@ -325,6 +397,55 @@ export function WorldSandboxView({
       if (err instanceof DOMException && err.name === 'AbortError') return;
       reportControllerError(controller, err);
     });
+  };
+
+  const handleRunPreview = async () => {
+    if (!state.chatId) return;
+    const seq = ++previewSeqRef.current;
+    setPreviewing(true);
+    try {
+      await controller.runSimulationInjectionPreview();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      reportControllerError(controller, err);
+    } finally {
+      if (previewSeqRef.current === seq) {
+        setPreviewing(false);
+      }
+    }
+  };
+
+  const handleOpenPreviewDrawer = () => {
+    setPreviewOpen(true);
+    if (state.chatId && !injectionSnapshot && !previewing) {
+      void handleRunPreview();
+    }
+  };
+
+  const handleCopyPreview = async () => {
+    if (!injectionSnapshot?.promptText) return;
+    const markCopied = () => {
+      setCopiedPreview(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedPreview(false);
+        copyTimerRef.current = null;
+      }, 1600);
+    };
+    try {
+      await navigator.clipboard.writeText(injectionSnapshot.promptText);
+      markCopied();
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = injectionSnapshot.promptText;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      markCopied();
+    }
   };
 
   const handleConfirmLeap = (e?: Event) => {
@@ -362,9 +483,13 @@ export function WorldSandboxView({
       return;
     }
 
+    const expectedBranch = state.chronicle.map((item) => ({
+      floorId: item.floorId,
+      swipeId: item.swipeId,
+    }));
     setLeapError(null);
     setLeapOpen(false);
-    void controller.runSimulationStep({ mode: 'epoch', timeAdvance }).catch((err) => {
+    void controller.runSimulationStep({ mode: 'epoch', timeAdvance, expectedBranch }).catch((err) => {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       reportControllerError(controller, err);
     });
@@ -376,22 +501,36 @@ export function WorldSandboxView({
     const instruction = submittedRawText.trim();
     if (!instruction || submittingSeed) return;
     const submittedChatId = state.chatId;
+    const submittedBranchSig = activeBranchSignature;
     const submittedEntityIds = [...seedEntityIds];
     const seq = ++seedSubmitSeqRef.current;
     setSubmittingSeed(true);
     setSeedError(null);
+    const expectedBranch = state.chronicle.map((item) => ({
+      floorId: item.floorId,
+      swipeId: item.swipeId,
+    }));
     try {
-      await controller.applySimulationOverride({
-        type: 'addSeed',
-        seed: {
-          id: createSeedId(),
-          instruction,
-          status: 'pending',
-          involvedEntityIds: submittedEntityIds,
-          visibility: seedVisibility,
+      await controller.applySimulationOverride(
+        {
+          type: 'addSeed',
+          seed: {
+            id: createSeedId(),
+            instruction,
+            status: 'pending',
+            involvedEntityIds: submittedEntityIds,
+            visibility: seedVisibility,
+          },
         },
-      });
-      if (chatIdRef.current !== submittedChatId || seedSubmitSeqRef.current !== seq) return;
+        { expectedBranch },
+      );
+      if (
+        chatIdRef.current !== submittedChatId ||
+        branchSignatureRef.current !== submittedBranchSig ||
+        seedSubmitSeqRef.current !== seq
+      ) {
+        return;
+      }
       if (seedTextRef.current === submittedRawText) {
         setSeedText((current) => (current === submittedRawText ? '' : current));
         const currentEntities = seedEntityIdsRef.current;
@@ -404,7 +543,11 @@ export function WorldSandboxView({
         }
       }
     } catch (err) {
-      if (chatIdRef.current === submittedChatId && seedSubmitSeqRef.current === seq) {
+      if (
+        chatIdRef.current === submittedChatId &&
+        branchSignatureRef.current === submittedBranchSig &&
+        seedSubmitSeqRef.current === seq
+      ) {
         setSeedError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -416,12 +559,20 @@ export function WorldSandboxView({
 
   const handleCancelSeed = async (id: string) => {
     const startedChatId = state.chatId;
+    const startedBranchSig = activeBranchSignature;
     setCancellingSeedId(id);
     setSeedError(null);
+    const expectedBranch = state.chronicle.map((item) => ({
+      floorId: item.floorId,
+      swipeId: item.swipeId,
+    }));
     try {
-      await controller.applySimulationOverride({ type: 'cancelSeed', id });
+      await controller.applySimulationOverride({ type: 'cancelSeed', id }, { expectedBranch });
     } catch (err) {
-      if (chatIdRef.current === startedChatId) {
+      if (
+        chatIdRef.current === startedChatId &&
+        branchSignatureRef.current === startedBranchSig
+      ) {
         setSeedError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -535,7 +686,6 @@ export function WorldSandboxView({
             </div>
           </div>
 
-          {/* Pulse Gauge Bar */}
           <div
             class="mg-pulse-track"
             role="meter"
@@ -553,7 +703,6 @@ export function WorldSandboxView({
 
           {releasedHint && <div class="mg-hint">{releasedHint}</div>}
 
-          {/* Attribution Pills */}
           {(tensionReasons.length > 0 || !releasedByLatestTick) && (
             <div class="mg-tension-reasons">
               {tensionReasons.length === 0 ? (
@@ -583,9 +732,9 @@ export function WorldSandboxView({
         </div>
       </div>
 
-      {/* Quick Action Bar + Perspective Switch */}
+      {/* Compact Quick Action Bar + Perspective Switch */}
       <div class="mg-sim-action-bar">
-        <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+        <div class="mg-row" style={{ gap: '7px', flexWrap: 'wrap' }}>
           {simJob ? (
             <>
               <span class="mg-badge mg-badge--event" style={{ padding: '5px 10px' }}>
@@ -607,48 +756,66 @@ export function WorldSandboxView({
             <>
               <button
                 type="button"
-                class="mg-btn mg-btn--accent"
+                class="mg-btn mg-btn--sm mg-btn--accent"
                 disabled={!simAvail.canRunSim}
                 title={simAvail.disabledReason ?? '基于当前局势推演一拍'}
                 onClick={handleRunRipple}
               >
-                <Orbit size={14} />
-                推演一拍（局部连锁）
+                <Orbit size={13} />
+                推演一拍
               </button>
 
               <button
                 type="button"
-                class={`mg-btn ${leapOpen ? 'mg-btn--primary' : ''}`}
+                class="mg-btn mg-btn--sm"
                 disabled={!simAvail.canRunTimeLeap}
                 title={
                   !timeProgressionEnabled
                     ? '请先在「推演策略」启用时间推进模块'
                     : (simAvail.disabledReason ?? '跳过一段时间进行大跨度推演')
                 }
-                aria-expanded={leapOpen}
                 onClick={() => {
                   if (!simAvail.canRunTimeLeap) return;
-                  setLeapOpen((v) => !v);
+                  setLeapError(null);
+                  setLeapOpen(true);
                 }}
               >
-                <FastForward size={14} />
+                <FastForward size={13} />
                 时光跃迁
               </button>
-
-              {simAvail.canRunSim && !timeProgressionEnabled && (
-                <span class="mg-hint">时光跃迁需先在「推演策略」启用时间推进模块</span>
-              )}
             </>
           )}
 
           <button
             type="button"
-            class="mg-btn mg-btn--ghost"
+            class="mg-btn mg-btn--sm"
+            onClick={() => setSeedDrawerOpen(true)}
+          >
+            <Send size={13} />
+            天命指令
+            {pendingSeedCount > 0 && (
+              <span class="mg-subnav-count mg-mono mg-subnav-count--loop">{pendingSeedCount}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            class="mg-btn mg-btn--sm"
+            disabled={!state.chatId}
+            onClick={handleOpenPreviewDrawer}
+          >
+            <FileCode2 size={13} />
+            注入预览
+          </button>
+
+          <button
+            type="button"
+            class="mg-btn mg-btn--sm mg-btn--ghost"
             disabled={!state.chatId || resettingSim}
             title="清空当前聊天的所有推演记录（保留记忆图谱）"
             onClick={() => setConfirmResetSim((prev) => !prev)}
           >
-            <Trash2 size={14} />
+            <Trash2 size={13} />
             清空推演
           </button>
         </div>
@@ -656,16 +823,16 @@ export function WorldSandboxView({
         <PerspectiveToggle value={perspective} onChange={onPerspectiveChange} />
       </div>
 
+      {/* Lightweight Reset Confirmation */}
       {confirmResetSim && (
-        <div
-          class="mg-card mg-row-between"
-          style={{ padding: '12px 14px', flexWrap: 'wrap', gap: '10px' }}
-        >
-          <span>清空当前聊天的推演条目、势能与冷却（不影响记忆图谱）？</span>
+        <div class="mg-card mg-sim-confirm-strip">
+          <span style={{ fontSize: '12.5px' }}>
+            清空当前聊天的推演条目、势能与冷却（保留记忆图谱）？
+          </span>
           <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
             <button
               type="button"
-              class="mg-btn mg-btn--sm mg-btn--danger"
+              class="mg-btn mg-btn--xs mg-btn--danger"
               disabled={resettingSim || !state.chatId}
               onClick={() => void handleConfirmResetSim()}
             >
@@ -674,7 +841,7 @@ export function WorldSandboxView({
             </button>
             <button
               type="button"
-              class="mg-btn mg-btn--sm mg-btn--ghost"
+              class="mg-btn mg-btn--xs mg-btn--ghost"
               disabled={resettingSim}
               onClick={() => setConfirmResetSim(false)}
             >
@@ -684,345 +851,12 @@ export function WorldSandboxView({
         </div>
       )}
 
-      {/* Collapsible Time Leap Drawer */}
-      {leapOpen && simAvail.canRunTimeLeap && (
-        <form class="mg-card mg-sim-leap-panel" onSubmit={handleConfirmLeap}>
-          <div class="mg-row-between" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
-            <div>
-              <div class="mg-serif" style={{ fontSize: '14.5px', fontWeight: 700 }}>
-                时光跃迁推演
-              </div>
-              <div class="mg-hint">
-                跳过一段时间，让离场人物、势力格局与事件钟按跨越时长同步演进。
-              </div>
-            </div>
-            <button
-              type="button"
-              class="mg-icon-btn"
-              aria-label="收起时光跃迁"
-              onClick={() => setLeapOpen(false)}
-            >
-              <X size={14} />
-            </button>
-          </div>
-
-          <div class="mg-col" style={{ gap: '10px' }}>
-            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-              <span class="mg-hint" style={{ marginRight: '4px' }}>
-                快捷跨度
-              </span>
-              {[1, 3, 7].map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  class={`mg-chip ${!leapJump.trim() && leapDays === String(d) ? 'mg-chip--active' : ''}`}
-                  onClick={() => {
-                    setLeapJump('');
-                    setLeapDays(String(d));
-                    setLeapError(null);
-                  }}
-                >
-                  +{d} 天
-                </button>
-              ))}
-              <button
-                type="button"
-                class={`mg-chip ${!leapJump.trim() && leapDays === '' ? 'mg-chip--active' : ''}`}
-                onClick={() => {
-                  setLeapJump('');
-                  setLeapDays('');
-                  setLeapError(null);
-                }}
-              >
-                同日换时段
-              </button>
-            </div>
-
-            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-              <span class="mg-hint" style={{ marginRight: '4px' }}>
-                目标时段
-              </span>
-              <button
-                type="button"
-                class={`mg-chip ${leapSlot === '' ? 'mg-chip--active' : ''}`}
-                onClick={() => setLeapSlot('')}
-              >
-                不限
-              </button>
-              {TIME_SLOTS.map((slot) => (
-                <button
-                  key={slot}
-                  type="button"
-                  class={`mg-chip ${leapSlot === slot ? 'mg-chip--active' : ''}`}
-                  onClick={() => {
-                    setLeapSlot(slot);
-                    setLeapError(null);
-                  }}
-                >
-                  {slot}
-                </button>
-              ))}
-            </div>
-
-            <div class="mg-form-grid">
-              <div class="mg-field">
-                <label class="mg-label">自定义天数</label>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  class="mg-input mg-mono"
-                  placeholder={leapJump.trim() ? '已由大跨度接管' : '留空表示不跨日'}
-                  disabled={leapJump.trim().length > 0}
-                  value={leapDays}
-                  onInput={(e) => {
-                    setLeapDays((e.target as HTMLInputElement).value);
-                    setLeapError(null);
-                  }}
-                />
-              </div>
-              <div class="mg-field">
-                <label class="mg-label">自定义大跨度（如“半月后”）</label>
-                <input
-                  type="text"
-                  class="mg-input"
-                  placeholder="填此项会替代天数，如：数月后"
-                  value={leapJump}
-                  onInput={(e) => {
-                    setLeapJump((e.target as HTMLInputElement).value);
-                    setLeapError(null);
-                  }}
-                />
-              </div>
-              <div class="mg-field mg-form-span-2">
-                <label class="mg-label">历法注脚（可选）</label>
-                <input
-                  type="text"
-                  class="mg-input"
-                  placeholder="如：秋分夜、元历三年冬"
-                  value={leapAnchor}
-                  onInput={(e) => setLeapAnchor((e.target as HTMLInputElement).value)}
-                />
-              </div>
-            </div>
-
-            {leapError && (
-              <div class="mg-hint" style={{ color: 'var(--mg-danger)' }}>
-                {leapError}
-              </div>
-            )}
-
-            <div class="mg-row" style={{ justifyContent: 'flex-end', gap: '8px' }}>
-              <button type="button" class="mg-btn mg-btn--sm" onClick={() => setLeapOpen(false)}>
-                取消
-              </button>
-              <button
-                type="submit"
-                class="mg-btn mg-btn--sm mg-btn--accent"
-                disabled={!simAvail.canRunTimeLeap}
-              >
-                <FastForward size={13} />
-                开始跃迁推演
-              </button>
-            </div>
-          </div>
-        </form>
-      )}
-
-      {/* Director Seed Bar */}
-      <div class="mg-card" style={{ padding: '16px 18px' }}>
-        <div class="mg-row-between" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '6px' }}>
-          <div>
-            <h3 class="mg-section-heading" style={{ marginBottom: '2px', fontSize: '15px' }}>
-              天命指令
-            </h3>
-            <p class="mg-hint" style={{ margin: 0 }}>
-              埋下一条幕后方向指引，下次推演时世界会自然将其纳入局势演进。
-            </p>
-          </div>
-          {sortedSeeds.filter((s) => s.status === 'pending').length > 0 && (
-            <span class="mg-badge mg-badge--loop mg-mono">
-              待触发 {sortedSeeds.filter((s) => s.status === 'pending').length}
-            </span>
-          )}
-        </div>
-
-        <form class="mg-col" style={{ gap: '10px' }} onSubmit={handleAddSeed}>
-          <textarea
-            class="mg-textarea"
-            rows={2}
-            placeholder="例如：北境商路因大雪中断，城中粮价暗中上涨，各方开始囤货…"
-            value={seedText}
-            onInput={(e) => setSeedText((e.target as HTMLTextAreaElement).value)}
-          />
-
-          <div class="mg-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
-            <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap', flex: 1, minWidth: '220px' }}>
-              <select
-                class="mg-select"
-                style={{ width: 'auto', minWidth: '120px' }}
-                aria-label="指令初始可见度"
-                value={seedVisibility}
-                onChange={(e) =>
-                  setSeedVisibility((e.target as HTMLSelectElement).value as SimulationVisibility)
-                }
-              >
-                <option value="latent">暗流（幕后埋线）</option>
-                <option value="rumor">风声（侧面传闻）</option>
-                <option value="surfaced">浮现（明面动向）</option>
-              </select>
-
-              {entitiesList.length > 0 && (
-                <select
-                  class="mg-select"
-                  style={{ width: 'auto', minWidth: '160px', maxWidth: '220px' }}
-                  aria-label="关联实体"
-                  value={seedEntityPick}
-                  onChange={(e) => {
-                    const id = (e.target as HTMLSelectElement).value;
-                    if (id && !seedEntityIds.includes(id)) {
-                      setSeedEntityIds((prev) => [...prev, id]);
-                    }
-                    setSeedEntityPick('');
-                  }}
-                >
-                  <option value="">+ 关联人物/势力（可选）</option>
-                  {entitiesList
-                    .filter((ent) => !seedEntityIds.includes(ent.id))
-                    .map((ent) => (
-                      <option key={ent.id} value={ent.id}>
-                        {ent.name}
-                      </option>
-                    ))}
-                </select>
-              )}
-            </div>
-
-            <button
-              type="submit"
-              class="mg-btn mg-btn--sm mg-btn--primary"
-              disabled={!seedText.trim() || submittingSeed}
-            >
-              {submittingSeed ? <Loader2 size={13} class="mg-spin" /> : <Send size={13} />}
-              投放指令
-            </button>
-          </div>
-
-          {seedEntityIds.length > 0 && (
-            <div class="mg-tag-list">
-              {seedEntityIds.map((id) => (
-                <span key={id} class="mg-tag-pill">
-                  <span>{resolveEntityName(graph, id)}</span>
-                  <button
-                    type="button"
-                    aria-label="移除关联实体"
-                    onClick={() => setSeedEntityIds((prev) => prev.filter((item) => item !== id))}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          {seedError && (
-            <div class="mg-hint" style={{ color: 'var(--mg-danger)' }} role="alert">
-              {seedError}
-            </div>
-          )}
-        </form>
-
-        {sortedSeeds.length > 0 && (
-          <div class="mg-seed-list">
-            {sortedSeeds.map((seed) => {
-              const isPending = seed.status === 'pending';
-              const isCancelling = cancellingSeedId === seed.id;
-              const isVeiledLatent = perspective === 'player' && seed.visibility === 'latent';
-              return (
-                <div
-                  key={seed.id}
-                  class={`mg-seed-item ${seed.status === 'cancelled' ? 'mg-seed-item--muted' : ''}`}
-                >
-                  {isVeiledLatent ? (
-                    <>
-                      <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
-                        <span
-                          class={`mg-badge ${
-                            isPending
-                              ? 'mg-badge--loop'
-                              : seed.status === 'triggered'
-                                ? 'mg-badge--success'
-                                : 'mg-badge--muted'
-                          }`}
-                        >
-                          {isPending ? '待触发' : seed.status === 'triggered' ? '已融入推演' : '已取消'}
-                        </span>
-                        <span class="mg-badge mg-badge--tom">
-                          <CloudFog size={11} />
-                          存在隐秘导演指令
-                        </span>
-                        <span class="mg-hint">切至上帝视角可见全文</span>
-                      </div>
-                      <button
-                        type="button"
-                        class="mg-btn mg-btn--xs mg-btn--ghost"
-                        onClick={() => onPerspectiveChange('god')}
-                      >
-                        <Eye size={11} />
-                        切上帝视角
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <div class="mg-col" style={{ gap: '5px', flex: 1, minWidth: 0 }}>
-                        <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-                          <span
-                            class={`mg-badge ${
-                              isPending
-                                ? 'mg-badge--loop'
-                                : seed.status === 'triggered'
-                                  ? 'mg-badge--success'
-                                  : 'mg-badge--muted'
-                            }`}
-                          >
-                            {isPending ? '待触发' : seed.status === 'triggered' ? '已融入推演' : '已取消'}
-                          </span>
-                          <VisibilityBadge visibility={seed.visibility} />
-                          {seed.involvedEntityIds.map((eid) => (
-                            <span key={eid} class="mg-badge">
-                              {resolveEntityName(graph, eid)}
-                            </span>
-                          ))}
-                        </div>
-                        <div class="mg-seed-text">{seed.instruction}</div>
-                      </div>
-
-                      {isPending && (
-                        <button
-                          type="button"
-                          class="mg-btn mg-btn--xs mg-btn--ghost"
-                          disabled={isCancelling}
-                          onClick={() => void handleCancelSeed(seed.id)}
-                        >
-                          {isCancelling ? <Loader2 size={11} class="mg-spin" /> : <X size={11} />}
-                          取消
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Behind-the-Scenes Chronicle Feed */}
-      <div class="mg-card" style={{ padding: '16px 18px' }}>
+      {/* Lightweight Behind-the-Scenes Chronicle / Ripple Feed */}
+      <div class="mg-card mg-section-card">
         <div class="mg-row-between" style={{ marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
           <div>
             <h3 class="mg-section-heading" style={{ marginBottom: '2px', fontSize: '15px' }}>
-              幕后编年流
+              最近动态与幕后涟漪
             </h3>
             <p class="mg-hint" style={{ margin: 0 }}>
               {perspective === 'player'
@@ -1074,35 +908,471 @@ export function WorldSandboxView({
 
                   {visibleItems.length > 0 && (
                     <div class="mg-tick-items">
-                      {visibleItems.map(({ group, kind, item, displayVisibility }) => (
+                      {visibleItems.map(({ group, kind, item, projectedItem, displayVisibility }) => (
                         <div key={`${group}-${item.id}`} class="mg-tick-item-row">
                           <span class="mg-badge">{kind}</span>
                           <span class="mg-hint">[{SIM_VISIBILITY_LABELS[displayVisibility]}]</span>
                           <span class="mg-tick-item-text">
                             {perspective === 'god'
                               ? item.summary
-                              : item.observableSummary?.trim() || '察觉到一丝微妙异动，尚不明朗。'}
+                              : projectedItem.observableSummary?.trim() ||
+                                '察觉到一丝微妙异动，尚不明朗。'}
                           </span>
                         </div>
                       ))}
                     </div>
                   )}
 
-                  {perspective === 'player' && (hiddenLatentCount > 0 || (tick.chronicle && visibleItems.length === 0)) && (
-                    <div class="mg-tick-mist-note">
-                      <CloudFog size={13} />
-                      <span>
-                        {hiddenLatentCount > 0
-                          ? `另有 ${hiddenLatentCount} 条幕后暗流隐于迷雾中`
-                          : '本拍编年详情仅在上帝视角可见'}
-                      </span>
-                    </div>
-                  )}
+                  {perspective === 'player' &&
+                    (hiddenLatentCount > 0 || (tick.chronicle && visibleItems.length === 0)) && (
+                      <div class="mg-tick-mist-note">
+                        <CloudFog size={13} />
+                        <span>
+                          {hiddenLatentCount > 0
+                            ? `另有 ${hiddenLatentCount} 条幕后暗流隐于迷雾中`
+                            : '本拍编年详情仅在上帝视角可见'}
+                        </span>
+                      </div>
+                    )}
                 </div>
               ))}
           </div>
         )}
       </div>
+
+      {/* FocusDrawer 1: Time Leap Form */}
+      <FocusDrawer
+        open={leapOpen && simAvail.canRunTimeLeap}
+        title="时光跃迁推演"
+        subtitle="跳过一段时间，让离场人物、势力格局与事件钟按跨越时长同步演进。"
+        width="md"
+        onClose={() => setLeapOpen(false)}
+        footer={
+          <>
+            <span class="mg-hint">跃迁将触发一次大跨度世界推演（Epoch）</span>
+            <div class="mg-row" style={{ gap: '8px' }}>
+              <button
+                type="button"
+                class="mg-btn mg-btn--sm"
+                onClick={() => setLeapOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                class="mg-btn mg-btn--sm mg-btn--accent"
+                disabled={!simAvail.canRunTimeLeap}
+                onClick={() => handleConfirmLeap()}
+              >
+                <FastForward size={13} />
+                开始跃迁推演
+              </button>
+            </div>
+          </>
+        }
+      >
+        <form class="mg-col" style={{ gap: '14px' }} onSubmit={handleConfirmLeap}>
+          <div class="mg-drawer-section">
+            <div class="mg-drawer-section-title">快捷跨度</div>
+            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+              {[1, 3, 7].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  class={`mg-chip ${!leapJump.trim() && leapDays === String(d) ? 'mg-chip--active' : ''}`}
+                  onClick={() => {
+                    setLeapJump('');
+                    setLeapDays(String(d));
+                    setLeapError(null);
+                  }}
+                >
+                  +{d} 天
+                </button>
+              ))}
+              <button
+                type="button"
+                class={`mg-chip ${!leapJump.trim() && leapDays === '' ? 'mg-chip--active' : ''}`}
+                onClick={() => {
+                  setLeapJump('');
+                  setLeapDays('');
+                  setLeapError(null);
+                }}
+              >
+                同日换时段
+              </button>
+            </div>
+          </div>
+
+          <div class="mg-drawer-section">
+            <div class="mg-drawer-section-title">目标时段</div>
+            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                class={`mg-chip ${leapSlot === '' ? 'mg-chip--active' : ''}`}
+                onClick={() => setLeapSlot('')}
+              >
+                不限
+              </button>
+              {TIME_SLOTS.map((slot) => (
+                <button
+                  key={slot}
+                  type="button"
+                  class={`mg-chip ${leapSlot === slot ? 'mg-chip--active' : ''}`}
+                  onClick={() => {
+                    setLeapSlot(slot);
+                    setLeapError(null);
+                  }}
+                >
+                  {slot}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="mg-form-grid">
+            <div class="mg-field">
+              <label class="mg-label">自定义天数</label>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                class="mg-input mg-mono"
+                placeholder={leapJump.trim() ? '已由大跨度接管' : '留空表示不跨日'}
+                disabled={leapJump.trim().length > 0}
+                value={leapDays}
+                onInput={(e) => {
+                  setLeapDays((e.target as HTMLInputElement).value);
+                  setLeapError(null);
+                }}
+              />
+            </div>
+            <div class="mg-field">
+              <label class="mg-label">自定义大跨度（如“半月后”）</label>
+              <input
+                type="text"
+                class="mg-input"
+                placeholder="填此项会替代天数，如：数月后"
+                value={leapJump}
+                onInput={(e) => {
+                  setLeapJump((e.target as HTMLInputElement).value);
+                  setLeapError(null);
+                }}
+              />
+            </div>
+            <div class="mg-field mg-form-span-2">
+              <label class="mg-label">历法注脚（可选）</label>
+              <input
+                type="text"
+                class="mg-input"
+                placeholder="如：秋分夜、元历三年冬"
+                value={leapAnchor}
+                onInput={(e) => setLeapAnchor((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          </div>
+
+          {leapError && (
+            <div class="mg-alert mg-alert--danger" role="alert">
+              <span>{leapError}</span>
+            </div>
+          )}
+        </form>
+      </FocusDrawer>
+
+      {/* FocusDrawer 2: World Injection Text Preview */}
+      <FocusDrawer
+        open={previewOpen}
+        title="世界推演注入预览"
+        subtitle="查看下一次发送消息时将注入给正文主模型的 ChronoWeave World Live 文本与暗流拦截情况。"
+        width="lg"
+        headerBadge={
+          injectionSnapshot ? (
+            <span class="mg-badge mg-badge--entity mg-mono">
+              {injectionSnapshot.estimatedTokens} / {simSettings.injectTokenBudget}t
+            </span>
+          ) : undefined
+        }
+        onClose={() => setPreviewOpen(false)}
+        footer={
+          <>
+            <span class="mg-hint">暗流条目永远留在幕后，不会剧透给正文模型</span>
+            <div class="mg-row" style={{ gap: '8px' }}>
+              {injectionSnapshot?.promptText && (
+                <button
+                  type="button"
+                  class="mg-btn mg-btn--sm"
+                  onClick={() => void handleCopyPreview()}
+                >
+                  {copiedPreview ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedPreview ? '已复制' : '一键复制'}
+                </button>
+              )}
+              <button
+                type="button"
+                class="mg-btn mg-btn--sm mg-btn--accent"
+                disabled={previewing || !state.chatId}
+                onClick={() => void handleRunPreview()}
+              >
+                {previewing ? <Loader2 size={13} class="mg-spin" /> : <Radar size={13} />}
+                {previewing ? '预览中…' : '刷新预览'}
+              </button>
+            </div>
+          </>
+        }
+      >
+        <div class="mg-col" style={{ gap: '12px' }}>
+          {!injectionSnapshot ? (
+            <div class="mg-sim-empty-inline">
+              {previewing ? (
+                <>
+                  <Loader2 size={16} class="mg-spin" />
+                  <span>正在生成世界脉搏注入预览…</span>
+                </>
+              ) : (
+                <>
+                  <Eye size={16} style={{ color: 'var(--mg-ink-faint)' }} />
+                  <span>点击下方「刷新预览」检验本次实际送入主模型的世界脉搏文本。</span>
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                <span class="mg-badge mg-badge--entity mg-mono">
+                  占用 {injectionSnapshot.estimatedTokens} / {simSettings.injectTokenBudget} tokens
+                </span>
+                <span class="mg-badge mg-badge--success mg-mono">
+                  注入条目 {injectionSnapshot.injectedItemIds.length}
+                </span>
+                <span class="mg-badge mg-badge--tom mg-mono">
+                  已拦截暗流 {injectionSnapshot.suppressedLatentCount} 条
+                </span>
+              </div>
+
+              {injectionSnapshot.promptText ? (
+                <pre class="mg-wire-pre">{injectionSnapshot.promptText}</pre>
+              ) : (
+                <div class="mg-alert mg-alert--info">
+                  <span>
+                    {simSettings.injectStyle === 'silent'
+                      ? '当前注入风格为「静默记录」，仅保留后台记录，不向主模型注入文本。'
+                      : '当前没有符合条件的「风声 / 浮现」外部迹象，本次不产生注入。'}
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </FocusDrawer>
+
+      {/* FocusDrawer 3: Director Seeds Composer & List */}
+      <FocusDrawer
+        open={seedDrawerOpen}
+        title="天命指令"
+        subtitle="埋下一条幕后方向指引，下次推演时世界会自然将其纳入局势演进。"
+        width="md"
+        headerBadge={
+          pendingSeedCount > 0 ? (
+            <span class="mg-badge mg-badge--loop mg-mono">待触发 {pendingSeedCount}</span>
+          ) : undefined
+        }
+        onClose={() => setSeedDrawerOpen(false)}
+      >
+        <div class="mg-col" style={{ gap: '16px' }}>
+          <form class="mg-col" style={{ gap: '10px' }} onSubmit={handleAddSeed}>
+            <div class="mg-field">
+              <label class="mg-label">指令内容</label>
+              <textarea
+                class="mg-textarea"
+                rows={3}
+                placeholder="例如：北境商路因大雪中断，城中粮价暗中上涨，各方开始囤货…"
+                value={seedText}
+                onInput={(e) => setSeedText((e.target as HTMLTextAreaElement).value)}
+              />
+            </div>
+
+            <div class="mg-form-grid">
+              <div class="mg-field">
+                <label class="mg-label">初始可见度</label>
+                <select
+                  class="mg-select"
+                  aria-label="指令初始可见度"
+                  value={seedVisibility}
+                  onChange={(e) =>
+                    setSeedVisibility((e.target as HTMLSelectElement).value as SimulationVisibility)
+                  }
+                >
+                  <option value="latent">暗流（幕后埋线）</option>
+                  <option value="rumor">风声（侧面传闻）</option>
+                  <option value="surfaced">浮现（明面动向）</option>
+                </select>
+              </div>
+
+              {entitiesList.length > 0 && (
+                <div class="mg-field">
+                  <label class="mg-label">关联人物/势力（可选）</label>
+                  <select
+                    class="mg-select"
+                    aria-label="关联实体"
+                    value={seedEntityPick}
+                    onChange={(e) => {
+                      const id = (e.target as HTMLSelectElement).value;
+                      if (id && !seedEntityIds.includes(id)) {
+                        setSeedEntityIds((prev) => [...prev, id]);
+                      }
+                      setSeedEntityPick('');
+                    }}
+                  >
+                    <option value="">+ 选择关联实体</option>
+                    {entitiesList
+                      .filter((ent) => !seedEntityIds.includes(ent.id))
+                      .map((ent) => (
+                        <option key={ent.id} value={ent.id}>
+                          {ent.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {seedEntityIds.length > 0 && (
+              <div class="mg-tag-list">
+                {seedEntityIds.map((id) => (
+                  <span key={id} class="mg-tag-pill">
+                    <span>{resolveEntityName(graph, id)}</span>
+                    <button
+                      type="button"
+                      aria-label="移除关联实体"
+                      onClick={() => setSeedEntityIds((prev) => prev.filter((item) => item !== id))}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {seedError && (
+              <div class="mg-alert mg-alert--danger" role="alert">
+                <span>{seedError}</span>
+              </div>
+            )}
+
+            <div class="mg-row" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="submit"
+                class="mg-btn mg-btn--sm mg-btn--primary"
+                disabled={!seedText.trim() || submittingSeed}
+              >
+                {submittingSeed ? <Loader2 size={13} class="mg-spin" /> : <Send size={13} />}
+                投放指令
+              </button>
+            </div>
+          </form>
+
+          <hr class="mg-divider" />
+
+          <div class="mg-col" style={{ gap: '8px' }}>
+            <div class="mg-row-between">
+              <span class="mg-drawer-section-title" style={{ margin: 0 }}>
+                已投放指令（{sortedSeeds.length}）
+              </span>
+              {perspective === 'player' && (
+                <span class="mg-hint">玩家视角下隐藏暗流指令原文</span>
+              )}
+            </div>
+
+            {sortedSeeds.length === 0 ? (
+              <div class="mg-sim-empty-inline">
+                <Sparkles size={15} style={{ color: 'var(--mg-ink-faint)' }} />
+                <span>暂无已投放的天命指令。</span>
+              </div>
+            ) : (
+              <div class="mg-seed-list" style={{ marginTop: 0, paddingTop: 0, borderTop: 'none' }}>
+                {sortedSeeds.map((seed) => {
+                  const isPending = seed.status === 'pending';
+                  const isCancelling = cancellingSeedId === seed.id;
+                  const isVeiledLatent = perspective === 'player' && seed.visibility === 'latent';
+                  return (
+                    <div
+                      key={seed.id}
+                      class={`mg-seed-item ${seed.status === 'cancelled' ? 'mg-seed-item--muted' : ''}`}
+                    >
+                      {isVeiledLatent ? (
+                        <>
+                          <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
+                            <span
+                              class={`mg-badge ${
+                                isPending
+                                  ? 'mg-badge--loop'
+                                  : seed.status === 'triggered'
+                                    ? 'mg-badge--success'
+                                    : 'mg-badge--muted'
+                              }`}
+                            >
+                              {isPending ? '待触发' : seed.status === 'triggered' ? '已融入推演' : '已取消'}
+                            </span>
+                            <span class="mg-badge mg-badge--tom">
+                              <CloudFog size={11} />
+                              存在隐秘导演指令
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            class="mg-btn mg-btn--xs mg-btn--ghost"
+                            onClick={() => onPerspectiveChange('god')}
+                          >
+                            <Eye size={11} />
+                            切上帝视角
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <div class="mg-col" style={{ gap: '5px', flex: 1, minWidth: 0 }}>
+                            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+                              <span
+                                class={`mg-badge ${
+                                  isPending
+                                    ? 'mg-badge--loop'
+                                    : seed.status === 'triggered'
+                                      ? 'mg-badge--success'
+                                      : 'mg-badge--muted'
+                                }`}
+                              >
+                                {isPending ? '待触发' : seed.status === 'triggered' ? '已融入推演' : '已取消'}
+                              </span>
+                              <VisibilityBadge visibility={seed.visibility} />
+                              {seed.involvedEntityIds.map((eid) => (
+                                <span key={eid} class="mg-badge">
+                                  {resolveEntityName(graph, eid)}
+                                </span>
+                              ))}
+                            </div>
+                            <div class="mg-seed-text">{seed.instruction}</div>
+                          </div>
+
+                          {isPending && (
+                            <button
+                              type="button"
+                              class="mg-btn mg-btn--xs mg-btn--ghost"
+                              disabled={isCancelling}
+                              onClick={() => void handleCancelSeed(seed.id)}
+                            >
+                              {isCancelling ? <Loader2 size={11} class="mg-spin" /> : <X size={11} />}
+                              取消
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </FocusDrawer>
     </div>
   );
 }

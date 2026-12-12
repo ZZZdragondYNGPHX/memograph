@@ -6,8 +6,10 @@ import {
   Download,
   FlaskConical,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
+  Save,
   Sparkles,
   Trash2,
   Upload,
@@ -22,6 +24,7 @@ import {
   type TagCleanPreset,
   type TagCleanRule,
 } from '../../../types';
+import { FocusDrawer } from '../../components/FocusDrawer';
 import { TAG_ACTION_LABELS } from '../../components/labels';
 
 const DEFAULT_SANDBOX_RAW = `<think>\n主角此刻心里暗自盘算着隐瞒怀表的事情。\n</think>\n<content>\n沈辞轻轻合上怀表盖，不动声色地放回大衣内袋：“昨晚我一直在书房整理旧信，没见过那把钥匙。”\n</content>\n<UpdateVariable>\n{"沈辞.信任度": 42, "怀表.位置": "大衣内袋"}\n</UpdateVariable>\n<ooc>（这里安排一个伏笔）</ooc>`;
@@ -34,6 +37,8 @@ interface TagCleaningSectionProps {
   chronicle: FloorChronicleItem[];
   controller: MemoGraphController;
 }
+
+type TagDrawerMode = 'rule' | 'sandbox' | 'sync' | null;
 
 function createId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -48,17 +53,26 @@ export function TagCleaningSection({
   controller,
 }: TagCleaningSectionProps) {
   const [ruleScope, setRuleScope] = useState<'global' | 'character'>('global');
-  const [addRuleTab, setAddRuleTab] = useState<'tag_name' | 'custom_regex'>('tag_name');
-  const [newRuleName, setNewRuleName] = useState('');
-  const [newTagName, setNewTagName] = useState('');
-  const [newRuleAction, setNewRuleAction] = useState<TagAction>('drop_block');
-  const [newChannelName, setNewChannelName] = useState('');
-  const [newRegexPattern, setNewRegexPattern] = useState('');
-  const [newRegexFlags, setNewRegexFlags] = useState('gis');
-  const [newRegexReplace, setNewRegexReplace] = useState('');
+  const [drawerMode, setDrawerMode] = useState<TagDrawerMode>(null);
+
+  // Create / Edit rule form state
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [ruleFormTab, setRuleFormTab] = useState<'tag_name' | 'custom_regex'>('tag_name');
+  const [ruleName, setRuleName] = useState('');
+  const [tagName, setTagName] = useState('');
+  const [ruleAction, setRuleAction] = useState<TagAction>('drop_block');
+  const [channelName, setChannelName] = useState('');
+  const [regexPattern, setRegexPattern] = useState('');
+  const [regexFlags, setRegexFlags] = useState('gis');
+  const [regexReplace, setRegexReplace] = useState('');
+  const [ruleFormError, setRuleFormError] = useState<string | null>(null);
+
+  // Sandbox state
   const [sandboxRaw, setSandboxRaw] = useState(DEFAULT_SANDBOX_RAW);
   const [selectedSandboxFloor, setSelectedSandboxFloor] = useState('');
   const [sandboxTab, setSandboxTab] = useState<'prose' | 'removed'>('prose');
+
+  // Inkframe sync state
   const [syncStatus, setSyncStatus] = useState<{
     available: boolean;
     mode: 'bridge' | 'settings' | 'none';
@@ -68,6 +82,8 @@ export function TagCleaningSection({
     level: 'success' | 'danger';
     message: string;
   } | null>(null);
+
+  // Preset state
   const [presetBusyId, setPresetBusyId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState('');
   const [savingPreset, setSavingPreset] = useState(false);
@@ -84,14 +100,9 @@ export function TagCleaningSection({
 
   useEffect(() => {
     setRuleScope('global');
-    setAddRuleTab('tag_name');
-    setNewRuleName('');
-    setNewTagName('');
-    setNewRuleAction('drop_block');
-    setNewChannelName('');
-    setNewRegexPattern('');
-    setNewRegexFlags('gis');
-    setNewRegexReplace('');
+    setDrawerMode(null);
+    setEditingRuleId(null);
+    setRuleFormError(null);
     setSyncFeedback(null);
     setPresetError(null);
   }, [characterKey]);
@@ -128,52 +139,101 @@ export function TagCleaningSection({
     });
   };
 
-  const handleAddCustomRule = async () => {
-    if (addRuleTab === 'tag_name') {
-      const cleanTag = newTagName.trim().replace(/^<|>$/g, '').replace(/^\//, '').trim();
-      if (!cleanTag || !/^[^\s<>/"'=]+$/.test(cleanTag)) return;
-      const rule: TagCleanRule = {
-        id: createId('rule'),
-        name: newRuleName.trim() || `${TAG_ACTION_LABELS[newRuleAction]} <${cleanTag}>`,
-        enabled: true,
-        builtIn: false,
+  const openCreateRuleDrawer = () => {
+    setEditingRuleId(null);
+    setRuleFormTab('tag_name');
+    setRuleName('');
+    setTagName('');
+    setRuleAction('drop_block');
+    setChannelName('');
+    setRegexPattern('');
+    setRegexFlags('gis');
+    setRegexReplace('');
+    setRuleFormError(null);
+    setDrawerMode('rule');
+  };
+
+  const openEditRuleDrawer = (rule: TagCleanRule) => {
+    setEditingRuleId(rule.id);
+    setRuleFormTab(rule.mode);
+    setRuleName(rule.name);
+    setTagName(rule.tagName ?? '');
+    setRuleAction(rule.action);
+    setChannelName(rule.channelName ?? '');
+    setRegexPattern(rule.pattern ?? '');
+    setRegexFlags(rule.flags ?? 'gis');
+    setRegexReplace(rule.replaceWith ?? '');
+    setRuleFormError(null);
+    setDrawerMode('rule');
+  };
+
+  const handleSaveRuleForm = async () => {
+    setRuleFormError(null);
+    const existing = editingRuleId
+      ? scopedRules.find((r) => r.id === editingRuleId) ?? null
+      : null;
+
+    if (ruleFormTab === 'tag_name') {
+      const cleanTag = tagName.trim().replace(/^<|>$/g, '').replace(/^\//, '').trim();
+      if (!cleanTag || !/^[^\s<>/"'=]+$/.test(cleanTag)) {
+        setRuleFormError('请输入有效的标签名（不含空格或尖括号）');
+        return;
+      }
+      const nextRule: TagCleanRule = {
+        id: existing ? existing.id : createId('rule'),
+        name: ruleName.trim() || `${TAG_ACTION_LABELS[ruleAction]} <${cleanTag}>`,
+        enabled: existing ? existing.enabled : true,
+        builtIn: existing ? existing.builtIn : false,
         mode: 'tag_name',
         tagName: cleanTag,
-        action: newRuleAction,
+        action: ruleAction,
         channelName:
-          newRuleAction === 'extract_channel'
-            ? newChannelName.trim() || cleanTag.toLowerCase()
+          ruleAction === 'extract_channel'
+            ? channelName.trim() || cleanTag.toLowerCase()
             : undefined,
-        order: (scopedRules.length + 1) * 10,
+        order: existing ? existing.order : (scopedRules.length + 1) * 10,
       };
-      await updateScopedRules([...scopedRules, rule]);
-      setNewRuleName('');
-      setNewTagName('');
-      setNewChannelName('');
-    } else {
-      if (!newRegexPattern.trim()) return;
-      const rule: TagCleanRule = {
-        id: createId('rule'),
-        name: newRuleName.trim() || `自定义正则 /${newRegexPattern.slice(0, 18)}/`,
-        enabled: true,
-        builtIn: false,
-        mode: 'custom_regex',
-        pattern: newRegexPattern,
-        flags: newRegexFlags.trim() || 'gis',
-        action: newRuleAction,
-        channelName:
-          newRuleAction === 'extract_channel'
-            ? newChannelName.trim() || 'custom'
-            : undefined,
-        replaceWith: newRegexReplace.length > 0 ? newRegexReplace : undefined,
-        order: (scopedRules.length + 1) * 10,
-      };
-      await updateScopedRules([...scopedRules, rule]);
-      setNewRuleName('');
-      setNewRegexPattern('');
-      setNewRegexReplace('');
-      setNewChannelName('');
+      if (existing) {
+        await updateScopedRules(scopedRules.map((r) => (r.id === existing.id ? nextRule : r)));
+      } else {
+        await updateScopedRules([...scopedRules, nextRule]);
+      }
+      setDrawerMode(null);
+      return;
     }
+
+    if (!regexPattern.trim()) {
+      setRuleFormError('请输入正则表达式源码');
+      return;
+    }
+    try {
+      // Validate regex syntax before saving
+      new RegExp(regexPattern, regexFlags.trim() || 'gis');
+    } catch (err) {
+      setRuleFormError(`正则语法无效：${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+
+    const nextRule: TagCleanRule = {
+      id: existing ? existing.id : createId('rule'),
+      name: ruleName.trim() || `自定义正则 /${regexPattern.slice(0, 18)}/`,
+      enabled: existing ? existing.enabled : true,
+      builtIn: existing ? existing.builtIn : false,
+      mode: 'custom_regex',
+      pattern: regexPattern,
+      flags: regexFlags.trim() || 'gis',
+      action: ruleAction,
+      channelName:
+        ruleAction === 'extract_channel' ? channelName.trim() || 'custom' : undefined,
+      replaceWith: regexReplace.length > 0 ? regexReplace : undefined,
+      order: existing ? existing.order : (scopedRules.length + 1) * 10,
+    };
+    if (existing) {
+      await updateScopedRules(scopedRules.map((r) => (r.id === existing.id ? nextRule : r)));
+    } else {
+      await updateScopedRules([...scopedRules, nextRule]);
+    }
+    setDrawerMode(null);
   };
 
   const allPresets = useMemo<TagCleanPreset[]>(
@@ -292,19 +352,13 @@ export function TagCleaningSection({
 
   return (
     <div class="mg-col" style={{ gap: '16px' }}>
-      <div class="mg-row-between" style={{ flexWrap: 'wrap', gap: '10px' }}>
-        <div>
-          <h2 class="mg-section-heading" style={{ marginBottom: '2px' }}>
-            标签清洗规则
-          </h2>
-          <p class="mg-hint" style={{ margin: 0 }}>
-            抽取前剥离思维链、状态栏与 OOC 标签，只在副本中处理，绝不改动原聊天。
-          </p>
-        </div>
-
-        <div class="mg-row" style={{ gap: '6px' }}>
+      {/* Scope Switcher + Compact Drawer Entry Actions */}
+      <div class="mg-toolbar">
+        <div class="mg-toolbar-group" role="tablist" aria-label="规则作用域">
           <button
             type="button"
+            role="tab"
+            aria-selected={ruleScope === 'global'}
             class={`mg-btn mg-btn--sm ${ruleScope === 'global' ? 'mg-btn--primary' : ''}`}
             onClick={() => setRuleScope('global')}
           >
@@ -312,6 +366,8 @@ export function TagCleaningSection({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={ruleScope === 'character'}
             class={`mg-btn mg-btn--sm ${ruleScope === 'character' ? 'mg-btn--primary' : ''}`}
             disabled={!characterKey}
             title={characterKey ? `编辑角色「${characterName}」专属覆盖` : '当前未加载角色卡'}
@@ -320,85 +376,37 @@ export function TagCleaningSection({
             角色覆盖{characterName ? ` · ${characterName}` : ''}
           </button>
         </div>
-      </div>
 
-      {/* Cross-Plugin Inkframe Sync Bar */}
-      <div class="mg-card mg-tag-sync-bar">
-        <div class="mg-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
-          <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
-            <span class="mg-serif" style={{ fontSize: '14px', fontWeight: 700 }}>
-              与 Inkframe 一键同步
-            </span>
-            {syncStatus.mode === 'bridge' ? (
-              <span class="mg-badge mg-badge--success">已连接 Inkframe（实时）</span>
-            ) : syncStatus.mode === 'settings' ? (
-              <span class="mg-badge mg-badge--entity">已检测到 Inkframe 配置</span>
-            ) : (
-              <span class="mg-badge mg-badge--muted">未检测到 Inkframe</span>
-            )}
-            <button
-              type="button"
-              class="mg-icon-btn"
-              aria-label="重新检测 Inkframe 连接状态"
-              title="重新检测 Inkframe 连接状态"
-              disabled={syncBusy !== null}
-              onClick={handleRefreshSyncStatus}
-            >
-              <RefreshCw size={13} />
-            </button>
-          </div>
-
-          <div class="mg-row mg-tag-sync-actions" style={{ gap: '6px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              class="mg-btn mg-btn--sm"
-              aria-label="从 Inkframe 拉取标签清洗规则"
-              title={
-                syncStatus.available
-                  ? `从 Inkframe 拉取规则到${scopeLabel}`
-                  : '未检测到 Inkframe，请先启用 Inkframe'
-              }
-              disabled={syncBusy !== null || !syncStatus.available}
-              onClick={handleSyncPull}
-            >
-              {syncBusy === 'pull' ? (
-                <Loader2 size={13} class="mg-spin" />
-              ) : (
-                <Download size={13} />
-              )}
-              从 Inkframe 拉取
-            </button>
-            <button
-              type="button"
-              class="mg-btn mg-btn--sm"
-              aria-label="推送标签清洗规则到 Inkframe"
-              title={
-                syncStatus.available
-                  ? `将当前${scopeLabel}推送到 Inkframe`
-                  : '未检测到 Inkframe，请先启用 Inkframe'
-              }
-              disabled={syncBusy !== null || !syncStatus.available}
-              onClick={handleSyncPush}
-            >
-              {syncBusy === 'push' ? (
-                <Loader2 size={13} class="mg-spin" />
-              ) : (
-                <Upload size={13} />
-              )}
-              推送到 Inkframe
-            </button>
-          </div>
+        <div class="mg-toolbar-group">
+          <button
+            type="button"
+            class="mg-btn mg-btn--sm"
+            onClick={() => {
+              setSyncStatus(controller.getInkframeTagCleanSyncStatus());
+              setDrawerMode('sync');
+            }}
+          >
+            <RefreshCw size={13} />
+            Inkframe 同步
+            {syncStatus.available && <span class="mg-subtab-dot mg-subtab-dot--on" />}
+          </button>
+          <button
+            type="button"
+            class="mg-btn mg-btn--sm"
+            onClick={() => setDrawerMode('sandbox')}
+          >
+            <FlaskConical size={13} />
+            清洗测试台
+          </button>
+          <button
+            type="button"
+            class="mg-btn mg-btn--sm mg-btn--accent"
+            onClick={openCreateRuleDrawer}
+          >
+            <Plus size={13} />
+            新增规则
+          </button>
         </div>
-
-        <p class="mg-hint" style={{ margin: 0 }}>
-          同步当前规则集；全局同步同时更新不可见字符设置，角色覆盖不改全局开关。同步回 ChronoWeave 时保留分流通道。
-        </p>
-
-        {syncFeedback && (
-          <div class={`mg-alert mg-alert--${syncFeedback.level}`} role="status">
-            <span>{syncFeedback.message}</span>
-          </div>
-        )}
       </div>
 
       {/* Quick Presets */}
@@ -406,8 +414,8 @@ export function TagCleaningSection({
         <div class="mg-row-between" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
           <div class="mg-row" style={{ gap: '7px' }}>
             <Sparkles size={14} style={{ color: 'var(--mg-entity)' }} />
-            <span class="mg-serif" style={{ fontSize: '15px', fontWeight: 700 }}>
-              快速布置预设
+            <span class="mg-serif" style={{ fontSize: '14.5px', fontWeight: 700 }}>
+              预设快选
             </span>
           </div>
           <span class="mg-badge">应用目标：{scopeLabel}</span>
@@ -418,7 +426,7 @@ export function TagCleaningSection({
             const isBusy = presetBusyId === preset.id;
             return (
               <div key={preset.id} class="mg-tag-preset-item">
-                <div class="mg-col" style={{ gap: '4px' }}>
+                <div class="mg-col" style={{ gap: '3px', minWidth: 0 }}>
                   <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: '13px' }}>{preset.name}</strong>
                     {preset.builtIn ? (
@@ -426,7 +434,7 @@ export function TagCleaningSection({
                     ) : (
                       <span class="mg-badge mg-badge--loop">自定义</span>
                     )}
-                    <span class="mg-badge mg-mono">{preset.rules.length} 条规则</span>
+                    <span class="mg-badge mg-mono">{preset.rules.length} 条</span>
                   </div>
                   {preset.description && (
                     <div class="mg-hint" style={{ fontSize: '11.5px' }}>
@@ -444,7 +452,7 @@ export function TagCleaningSection({
                     onClick={() => handleApplyPreset(preset)}
                   >
                     {isBusy && <Loader2 size={12} class="mg-spin" />}
-                    一键应用
+                    应用
                   </button>
                   {!preset.builtIn && (
                     <button
@@ -476,7 +484,7 @@ export function TagCleaningSection({
           />
           <button
             type="button"
-            class="mg-btn mg-btn--sm mg-btn--accent"
+            class="mg-btn mg-btn--sm"
             aria-label="保存当前为预设"
             disabled={!newPresetName.trim() || savingPreset}
             onClick={handleSaveCurrentAsPreset}
@@ -486,7 +494,7 @@ export function TagCleaningSection({
             ) : (
               <BookmarkPlus size={13} />
             )}
-            保存当前为预设
+            另存为预设
           </button>
         </div>
 
@@ -497,6 +505,7 @@ export function TagCleaningSection({
         )}
       </div>
 
+      {/* Character Override Status Banners */}
       {ruleScope === 'character' && characterKey && !hasCharOverride && (
         <div class="mg-alert mg-alert--info">
           <div class="mg-row-between" style={{ flex: 1, flexWrap: 'wrap', gap: '8px' }}>
@@ -507,7 +516,7 @@ export function TagCleaningSection({
               type="button"
               class="mg-btn mg-btn--sm mg-btn--primary"
               onClick={() =>
-                controller.updateSettings((prev) => ({
+                void controller.updateSettings((prev) => ({
                   ...prev,
                   characterRuleOverrides: {
                     ...prev.characterRuleOverrides,
@@ -531,7 +540,7 @@ export function TagCleaningSection({
             type="button"
             class="mg-btn mg-btn--xs mg-btn--danger"
             onClick={() =>
-              controller.updateSettings((prev) => {
+              void controller.updateSettings((prev) => {
                 const nextOverrides = { ...prev.characterRuleOverrides };
                 delete nextOverrides[characterKey];
                 return { ...prev, characterRuleOverrides: nextOverrides };
@@ -543,7 +552,7 @@ export function TagCleaningSection({
         </div>
       )}
 
-      {/* Rules List */}
+      {/* Streamlined Rules List */}
       <div class="mg-col" style={{ gap: '8px' }}>
         {scopedRules.map((rule, idx) => (
           <div key={rule.id} class="mg-rule-row">
@@ -554,7 +563,7 @@ export function TagCleaningSection({
                 aria-checked={rule.enabled}
                 class={`mg-switch ${rule.enabled ? 'mg-switch--on' : ''}`}
                 onClick={() =>
-                  updateScopedRules(
+                  void updateScopedRules(
                     scopedRules.map((r) =>
                       r.id === rule.id ? { ...r, enabled: !r.enabled } : r,
                     ),
@@ -589,7 +598,7 @@ export function TagCleaningSection({
                 </div>
                 <div class="mg-mono mg-hint" style={{ fontSize: '11.5px', marginTop: '2px' }}>
                   {rule.mode === 'tag_name'
-                    ? `<${rule.tagName}>…</${rule.tagName}>（容错大小写/属性/未闭合）`
+                    ? `<${rule.tagName}>…</${rule.tagName}>`
                     : `/${rule.pattern}/${rule.flags ?? 'gis'}${rule.replaceWith ? ` → "${rule.replaceWith}"` : ''}`}
                 </div>
               </div>
@@ -599,9 +608,18 @@ export function TagCleaningSection({
               <button
                 type="button"
                 class="mg-icon-btn"
+                title="编辑规则"
+                aria-label={`编辑规则 ${rule.name}`}
+                onClick={() => openEditRuleDrawer(rule)}
+              >
+                <Pencil size={13} />
+              </button>
+              <button
+                type="button"
+                class="mg-icon-btn"
                 title="上移优先级"
                 disabled={idx === 0}
-                onClick={() => handleMoveRule(idx, -1)}
+                onClick={() => void handleMoveRule(idx, -1)}
               >
                 <ArrowUp size={13} />
               </button>
@@ -610,7 +628,7 @@ export function TagCleaningSection({
                 class="mg-icon-btn"
                 title="下移优先级"
                 disabled={idx === scopedRules.length - 1}
-                onClick={() => handleMoveRule(idx, 1)}
+                onClick={() => void handleMoveRule(idx, 1)}
               >
                 <ArrowDown size={13} />
               </button>
@@ -621,7 +639,7 @@ export function TagCleaningSection({
                   title="删除自定义规则"
                   style={{ color: 'var(--mg-danger)' }}
                   onClick={() =>
-                    updateScopedRules(scopedRules.filter((r) => r.id !== rule.id))
+                    void updateScopedRules(scopedRules.filter((r) => r.id !== rule.id))
                   }
                 >
                   <Trash2 size={13} />
@@ -632,260 +650,278 @@ export function TagCleaningSection({
         ))}
       </div>
 
-      {/* Add Custom Rule */}
-      <div class="mg-card" style={{ padding: '16px 18px' }}>
-        <div class="mg-row-between" style={{ marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
-          <span class="mg-serif" style={{ fontSize: '15px', fontWeight: 700 }}>
-            添加自定义规则
-          </span>
+      {/* Drawer 1: Create / Edit Rule */}
+      <FocusDrawer
+        open={drawerMode === 'rule'}
+        title={editingRuleId ? '编辑清洗规则' : '新增清洗规则'}
+        subtitle={`目标规则集：${scopeLabel}`}
+        width="md"
+        onClose={() => setDrawerMode(null)}
+        footer={
+          <div class="mg-row-between" style={{ width: '100%', gap: '8px' }}>
+            <button
+              type="button"
+              class="mg-btn mg-btn--ghost"
+              onClick={() => setDrawerMode(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="mg-btn mg-btn--primary"
+              onClick={() => void handleSaveRuleForm()}
+            >
+              {editingRuleId ? <Save size={14} /> : <Plus size={14} />}
+              {editingRuleId ? '保存修改' : '添加到当前规则集'}
+            </button>
+          </div>
+        }
+      >
+        <div class="mg-col" style={{ gap: '14px' }}>
           <div class="mg-row" style={{ gap: '6px' }}>
             <button
               type="button"
-              class={`mg-chip ${addRuleTab === 'tag_name' ? 'mg-chip--active' : ''}`}
-              onClick={() => setAddRuleTab('tag_name')}
+              class={`mg-chip ${ruleFormTab === 'tag_name' ? 'mg-chip--active' : ''}`}
+              onClick={() => {
+                setRuleFormTab('tag_name');
+                setRuleFormError(null);
+              }}
             >
               按标签名
             </button>
             <button
               type="button"
-              class={`mg-chip ${addRuleTab === 'custom_regex' ? 'mg-chip--active' : ''}`}
-              onClick={() => setAddRuleTab('custom_regex')}
+              class={`mg-chip ${ruleFormTab === 'custom_regex' ? 'mg-chip--active' : ''}`}
+              onClick={() => {
+                setRuleFormTab('custom_regex');
+                setRuleFormError(null);
+              }}
             >
               按自定义正则
             </button>
           </div>
-        </div>
 
-        <div class="mg-form-grid">
+          <div class="mg-form-grid">
+            <div class="mg-field mg-form-span-2">
+              <label class="mg-label">规则名称（可选）</label>
+              <input
+                type="text"
+                class="mg-input"
+                placeholder="如：排除 OOC 旁白块"
+                value={ruleName}
+                onInput={(e) => setRuleName((e.target as HTMLInputElement).value)}
+              />
+            </div>
+
+            <div class="mg-field mg-form-span-2">
+              <label class="mg-label">处理动作</label>
+              <select
+                class="mg-select"
+                value={ruleAction}
+                onChange={(e) =>
+                  setRuleAction((e.target as HTMLSelectElement).value as TagAction)
+                }
+              >
+                <option value="drop_block">整块排除（不进入正文抽取）</option>
+                <option value="unwrap_keep">去壳保留正文（仅剥离外层标签）</option>
+                <option value="extract_channel">分流至专用通道</option>
+              </select>
+            </div>
+
+            {ruleFormTab === 'tag_name' ? (
+              <div class="mg-field mg-form-span-2">
+                <label class="mg-label">标签名（无需尖括号）</label>
+                <input
+                  type="text"
+                  class="mg-input mg-mono"
+                  placeholder="例如：ooc、inner_monologue、cot"
+                  value={tagName}
+                  onInput={(e) => {
+                    setTagName((e.target as HTMLInputElement).value);
+                    if (ruleFormError) setRuleFormError(null);
+                  }}
+                />
+                <span class="mg-hint">自动容错大小写、属性与未闭合标签。</span>
+              </div>
+            ) : (
+              <>
+                <div class="mg-field mg-form-span-2">
+                  <label class="mg-label">正则表达式源码</label>
+                  <input
+                    type="text"
+                    class="mg-input mg-mono"
+                    placeholder="例如：\[OOC:[^\]]*\]"
+                    value={regexPattern}
+                    onInput={(e) => {
+                      setRegexPattern((e.target as HTMLInputElement).value);
+                      if (ruleFormError) setRuleFormError(null);
+                    }}
+                  />
+                </div>
+                <div class="mg-field">
+                  <label class="mg-label">Flags</label>
+                  <input
+                    type="text"
+                    class="mg-input mg-mono"
+                    placeholder="gis"
+                    value={regexFlags}
+                    onInput={(e) => setRegexFlags((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="mg-field">
+                  <label class="mg-label">替换文本（留空即移除）</label>
+                  <input
+                    type="text"
+                    class="mg-input mg-mono"
+                    placeholder="留空即移除"
+                    value={regexReplace}
+                    onInput={(e) => setRegexReplace((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+              </>
+            )}
+
+            {ruleAction === 'extract_channel' && (
+              <div class="mg-field mg-form-span-2">
+                <label class="mg-label">分流通道名</label>
+                <input
+                  type="text"
+                  class="mg-input mg-mono"
+                  placeholder="如：mvu / status / lore"
+                  value={channelName}
+                  onInput={(e) => setChannelName((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
+          </div>
+
+          {ruleFormError && (
+            <div class="mg-alert mg-alert--danger" role="alert">
+              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>{ruleFormError}</span>
+            </div>
+          )}
+        </div>
+      </FocusDrawer>
+
+      {/* Drawer 2: Live Tag Cleaning Sandbox */}
+      <FocusDrawer
+        open={drawerMode === 'sandbox'}
+        title="实时清洗测试台"
+        subtitle={`基于当前「${scopeLabel}」实时预览，不影响原对话。`}
+        headerBadge={
+          <span class="mg-badge mg-mono">命中 {sandboxResult.removedSegments.length} 处</span>
+        }
+        width="lg"
+        onClose={() => setDrawerMode(null)}
+      >
+        <div class="mg-col" style={{ gap: '12px' }}>
+          {chronicle.length > 0 && (
+            <div class="mg-field">
+              <label class="mg-label">从当前对话载入楼层原文</label>
+              <select
+                class="mg-select"
+                value={selectedSandboxFloor}
+                onChange={(e) => {
+                  const rawVal = (e.target as HTMLSelectElement).value;
+                  setSelectedSandboxFloor(rawVal);
+                  if (!rawVal) {
+                    setSandboxRaw(DEFAULT_SANDBOX_RAW);
+                    return;
+                  }
+                  const floorNum = Number(rawVal);
+                  const found = chronicle.find((c) => c.floorId === floorNum);
+                  if (found) setSandboxRaw(found.rawText);
+                }}
+              >
+                <option value="">使用内置示例文本…</option>
+                {chronicle
+                  .slice()
+                  .reverse()
+                  .map((c) => (
+                    <option key={`${c.floorId}-${c.swipeId}`} value={String(c.floorId)}>
+                      #{c.floorId} {c.speaker}: {c.previewText.slice(0, 28)}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
+
           <div class="mg-field">
-            <label class="mg-label">规则名称（可选）</label>
-            <input
-              type="text"
-              class="mg-input"
-              placeholder="如：排除 OOC 旁白块"
-              value={newRuleName}
-              onInput={(e) => setNewRuleName((e.target as HTMLInputElement).value)}
+            <label class="mg-label">测试原文</label>
+            <textarea
+              class="mg-textarea mg-mono"
+              rows={5}
+              style={{ fontSize: '12px' }}
+              value={sandboxRaw}
+              onInput={(e) => {
+                setSelectedSandboxFloor('');
+                setSandboxRaw((e.target as HTMLTextAreaElement).value);
+              }}
             />
           </div>
 
-          <div class="mg-field">
-            <label class="mg-label">处理动作</label>
-            <select
-              class="mg-select"
-              value={newRuleAction}
-              onChange={(e) =>
-                setNewRuleAction((e.target as HTMLSelectElement).value as TagAction)
-              }
+          {sandboxResult.warnings.length > 0 && (
+            <div class="mg-alert mg-alert--warning">
+              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                {sandboxResult.warnings.map((w, i) => (
+                  <div key={i}>{w}</div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div class="mg-row" role="tablist" aria-label="清洗结果切换" style={{ gap: '6px' }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sandboxTab === 'prose'}
+              class={`mg-chip ${sandboxTab === 'prose' ? 'mg-chip--active' : ''}`}
+              onClick={() => setSandboxTab('prose')}
             >
-              <option value="drop_block">整块排除（不进入正文抽取）</option>
-              <option value="unwrap_keep">去壳保留正文（仅剥离外层标签）</option>
-              <option value="extract_channel">分流至专用通道</option>
-            </select>
+              送入抽取的纯净正文 ({sandboxResult.cleanedProse.length}字)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sandboxTab === 'removed'}
+              class={`mg-chip ${sandboxTab === 'removed' ? 'mg-chip--event-active' : ''}`}
+              onClick={() => setSandboxTab('removed')}
+            >
+              被排除 / 分流块 ({sandboxResult.removedSegments.length})
+            </button>
           </div>
 
-          {addRuleTab === 'tag_name' ? (
-            <div class="mg-field">
-              <label class="mg-label">标签名（无需尖括号）</label>
-              <input
-                type="text"
-                class="mg-input mg-mono"
-                placeholder="例如：ooc、inner_monologue、cot"
-                value={newTagName}
-                onInput={(e) => setNewTagName((e.target as HTMLInputElement).value)}
-              />
+          {sandboxTab === 'prose' ? (
+            <div class="mg-panel">
+              <div class="mg-panel-header">
+                <span class="mg-panel-title" style={{ fontSize: '13px' }}>
+                  送入抽取的纯净正文
+                </span>
+                <span class="mg-hint mg-mono">{sandboxResult.cleanedProse.length} 字</span>
+              </div>
+              <div
+                class="mg-panel-body mg-serif"
+                style={{
+                  whiteSpace: 'pre-wrap',
+                  fontSize: '13px',
+                  minHeight: '140px',
+                }}
+              >
+                {sandboxResult.cleanedProse || '（清洗后正文为空）'}
+              </div>
             </div>
           ) : (
-            <>
-              <div class="mg-field mg-form-span-2">
-                <label class="mg-label">正则表达式源码</label>
-                <input
-                  type="text"
-                  class="mg-input mg-mono"
-                  placeholder="例如：\[OOC:[^\]]*\]"
-                  value={newRegexPattern}
-                  onInput={(e) => setNewRegexPattern((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="mg-field">
-                <label class="mg-label">Flags</label>
-                <input
-                  type="text"
-                  class="mg-input mg-mono"
-                  placeholder="gis"
-                  value={newRegexFlags}
-                  onInput={(e) => setNewRegexFlags((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="mg-field">
-                <label class="mg-label">替换文本（留空即移除）</label>
-                <input
-                  type="text"
-                  class="mg-input mg-mono"
-                  placeholder="留空即移除"
-                  value={newRegexReplace}
-                  onInput={(e) => setNewRegexReplace((e.target as HTMLInputElement).value)}
-                />
-              </div>
-            </>
-          )}
-
-          {newRuleAction === 'extract_channel' && (
-            <div class="mg-field">
-              <label class="mg-label">分流通道名</label>
-              <input
-                type="text"
-                class="mg-input mg-mono"
-                placeholder="如：mvu / status / lore"
-                value={newChannelName}
-                onInput={(e) => setNewChannelName((e.target as HTMLInputElement).value)}
-              />
-            </div>
-          )}
-        </div>
-
-        <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'flex-end' }}>
-          <button
-            type="button"
-            class="mg-btn mg-btn--sm mg-btn--accent"
-            onClick={handleAddCustomRule}
-          >
-            <Plus size={13} />
-            添加到当前规则集
-          </button>
-        </div>
-      </div>
-
-      {/* Live Sandbox */}
-      <div class="mg-card" style={{ padding: '16px 18px' }}>
-        <div class="mg-row-between" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
-          <div class="mg-row" style={{ gap: '7px' }}>
-            <FlaskConical size={15} style={{ color: 'var(--mg-event)' }} />
-            <span class="mg-serif" style={{ fontSize: '15px', fontWeight: 700 }}>
-              清洗预览沙盒
-            </span>
-          </div>
-
-          {chronicle.length > 0 && (
-            <select
-              class="mg-select mg-sandbox-select"
-              style={{ width: 'auto', minWidth: '210px', padding: '5px 8px', fontSize: '12px' }}
-              value={selectedSandboxFloor}
-              onChange={(e) => {
-                const rawVal = (e.target as HTMLSelectElement).value;
-                setSelectedSandboxFloor(rawVal);
-                if (!rawVal) {
-                  setSandboxRaw(DEFAULT_SANDBOX_RAW);
-                  return;
-                }
-                const floorNum = Number(rawVal);
-                const found = chronicle.find((c) => c.floorId === floorNum);
-                if (found) setSandboxRaw(found.rawText);
-              }}
-            >
-              <option value="">载入当前聊天楼层原文…</option>
-              {chronicle
-                .slice()
-                .reverse()
-                .map((c) => (
-                  <option key={`${c.floorId}-${c.swipeId}`} value={String(c.floorId)}>
-                    #{c.floorId} {c.speaker}: {c.previewText.slice(0, 24)}
-                  </option>
-                ))}
-            </select>
-          )}
-        </div>
-
-        <div class="mg-field" style={{ marginBottom: '12px' }}>
-          <label class="mg-label">测试原文（仅用于预览，不影响原对话）</label>
-          <textarea
-            class="mg-textarea mg-mono"
-            rows={4}
-            style={{ fontSize: '12px' }}
-            value={sandboxRaw}
-            onInput={(e) => {
-              setSelectedSandboxFloor('');
-              setSandboxRaw((e.target as HTMLTextAreaElement).value);
-            }}
-          />
-        </div>
-
-        {sandboxResult.warnings.length > 0 && (
-          <div class="mg-alert mg-alert--warning" style={{ marginBottom: '12px' }}>
-            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <div>
-              {sandboxResult.warnings.map((w, i) => (
-                <div key={i}>{w}</div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div
-          class="mg-mobile-segmented"
-          role="tablist"
-          aria-label="清洗结果切换"
-          style={{ marginBottom: '10px' }}
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sandboxTab === 'prose'}
-            class={`mg-mobile-seg-btn ${sandboxTab === 'prose' ? 'mg-mobile-seg-btn--active' : ''}`}
-            onClick={() => setSandboxTab('prose')}
-          >
-            纯净正文 ({sandboxResult.cleanedProse.length}字)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sandboxTab === 'removed'}
-            class={`mg-mobile-seg-btn ${sandboxTab === 'removed' ? 'mg-mobile-seg-btn--active' : ''}`}
-            onClick={() => setSandboxTab('removed')}
-          >
-            分流与排除 ({sandboxResult.removedSegments.length})
-          </button>
-        </div>
-
-        <div class={`mg-sandbox-grid mg-sandbox-grid--mobile-${sandboxTab}`}>
-          <div class="mg-panel mg-sandbox-panel--prose">
-            <div class="mg-panel-header">
-              <span class="mg-panel-title" style={{ fontSize: '13px' }}>
-                送入抽取的纯净正文
-              </span>
-              <span class="mg-hint mg-mono">{sandboxResult.cleanedProse.length} 字</span>
-            </div>
-            <div
-              class="mg-panel-body mg-serif"
-              style={{
-                whiteSpace: 'pre-wrap',
-                fontSize: '13px',
-                minHeight: '110px',
-                maxHeight: '220px',
-              }}
-            >
-              {sandboxResult.cleanedProse || '（清洗后正文为空）'}
-            </div>
-          </div>
-
-          <div class="mg-panel mg-sandbox-panel--removed">
-            <div class="mg-panel-header">
-              <span class="mg-panel-title" style={{ fontSize: '13px' }}>
-                被排除 / 分流的标签块
-              </span>
-              <span class="mg-hint mg-mono">命中 {sandboxResult.removedSegments.length} 处</span>
-            </div>
-            <div
-              class="mg-panel-body"
-              style={{ minHeight: '110px', maxHeight: '220px', gap: '8px' }}
-            >
+            <div class="mg-col" style={{ gap: '8px' }}>
               {sandboxResult.removedSegments.length === 0 ? (
-                <span class="mg-hint">未命中任何规则</span>
+                <div class="mg-hint">未命中任何规则</div>
               ) : (
                 sandboxResult.removedSegments.map((seg, i) => (
                   <div
                     key={i}
                     class="mg-card"
-                    style={{ padding: '8px 10px', fontSize: '12px' }}
+                    style={{ padding: '10px 12px', fontSize: '12px' }}
                   >
                     <div class="mg-row" style={{ gap: '6px', marginBottom: '4px', flexWrap: 'wrap' }}>
                       <strong>{seg.ruleName}</strong>
@@ -910,16 +946,113 @@ export function TagCleaningSection({
                         fontSize: '11px',
                       }}
                     >
-                      {seg.raw.slice(0, 220)}
-                      {seg.raw.length > 220 ? '…' : ''}
+                      {seg.raw.slice(0, 260)}
+                      {seg.raw.length > 260 ? '…' : ''}
                     </div>
                   </div>
                 ))
               )}
             </div>
-          </div>
+          )}
         </div>
-      </div>
+      </FocusDrawer>
+
+      {/* Drawer 3: Inkframe Cross-Plugin Sync */}
+      <FocusDrawer
+        open={drawerMode === 'sync'}
+        title="与 Inkframe 同步"
+        subtitle={`当前操作作用域：${scopeLabel}`}
+        headerBadge={
+          syncStatus.mode === 'bridge' ? (
+            <span class="mg-badge mg-badge--success">实时连接</span>
+          ) : syncStatus.mode === 'settings' ? (
+            <span class="mg-badge mg-badge--entity">已检测配置</span>
+          ) : (
+            <span class="mg-badge mg-badge--muted">未检测到</span>
+          )
+        }
+        width="sm"
+        onClose={() => setDrawerMode(null)}
+      >
+        <div class="mg-col" style={{ gap: '14px' }}>
+          <div class="mg-row-between" style={{ gap: '8px' }}>
+            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+              <span class="mg-label">连接状态</span>
+              {syncStatus.mode === 'bridge' ? (
+                <span class="mg-badge mg-badge--success">已连接 Inkframe（实时）</span>
+              ) : syncStatus.mode === 'settings' ? (
+                <span class="mg-badge mg-badge--entity">已检测到 Inkframe 配置</span>
+              ) : (
+                <span class="mg-badge mg-badge--muted">未检测到 Inkframe</span>
+              )}
+            </div>
+            <button
+              type="button"
+              class="mg-icon-btn"
+              aria-label="重新检测 Inkframe 连接状态"
+              title="重新检测 Inkframe 连接状态"
+              disabled={syncBusy !== null}
+              onClick={handleRefreshSyncStatus}
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+
+          <p class="mg-hint" style={{ margin: 0 }}>
+            同步当前规则集；全局同步同时更新不可见字符设置，角色覆盖不改全局开关。同步回 ChronoWeave 时保留分流通道。
+          </p>
+
+          <div class="mg-col" style={{ gap: '8px' }}>
+            <button
+              type="button"
+              class="mg-btn"
+              style={{ width: '100%' }}
+              aria-label="从 Inkframe 拉取标签清洗规则"
+              title={
+                syncStatus.available
+                  ? `从 Inkframe 拉取规则到${scopeLabel}`
+                  : '未检测到 Inkframe，请先启用 Inkframe'
+              }
+              disabled={syncBusy !== null || !syncStatus.available}
+              onClick={handleSyncPull}
+            >
+              {syncBusy === 'pull' ? (
+                <Loader2 size={14} class="mg-spin" />
+              ) : (
+                <Download size={14} />
+              )}
+              从 Inkframe 拉取到{scopeLabel}
+            </button>
+
+            <button
+              type="button"
+              class="mg-btn"
+              style={{ width: '100%' }}
+              aria-label="推送标签清洗规则到 Inkframe"
+              title={
+                syncStatus.available
+                  ? `将当前${scopeLabel}推送到 Inkframe`
+                  : '未检测到 Inkframe，请先启用 Inkframe'
+              }
+              disabled={syncBusy !== null || !syncStatus.available}
+              onClick={handleSyncPush}
+            >
+              {syncBusy === 'push' ? (
+                <Loader2 size={14} class="mg-spin" />
+              ) : (
+                <Upload size={14} />
+              )}
+              将当前{scopeLabel}推送到 Inkframe
+            </button>
+          </div>
+
+          {syncFeedback && (
+            <div class={`mg-alert mg-alert--${syncFeedback.level}`} role="status">
+              <span>{syncFeedback.message}</span>
+            </div>
+          )}
+        </div>
+      </FocusDrawer>
     </div>
   );
 }

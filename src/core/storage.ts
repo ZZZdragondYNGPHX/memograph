@@ -5,7 +5,7 @@ import { createEmptyManualOverrides } from '../types/graph';
 import type { RecallSnapshot } from '../types/recall';
 import { devLogger, redactText } from './devLogger';
 import { hashChatId } from './hash';
-import { buildEventRedaction, normalizeEventAtom, resolveSourceEvent, type PathLocked } from './ledger';
+import { buildEventRedaction, isFloorDeltaValid, normalizeEventAtom, resolveSourceEvent, type PathLocked } from './ledger';
 import {
   CHAPTER_VECTOR_BUCKET,
   DELTA_BUCKET_SIZE,
@@ -48,7 +48,19 @@ type CovenantMutation = ManualCovenantOverrides | void | false;
 
 export interface StoredEmbedding { vector: Float32Array; extractedAt: number }
 export interface DeltaStatusUpdate {
-  key: string; expectedExtractedAt?: number; status: FloorDelta['status']; invalidateProseHash?: boolean; errorMessage?: string;
+  key: string; expectedExtractedAt?: number; expectedStatus?: FloorDelta['status']; expectedProseHash?: string; expectedInputHash?: string;
+  status: FloorDelta['status']; invalidateProseHash?: boolean; errorMessage?: string;
+  skipIfValidProseHash?: string;
+}
+
+interface DeltaSaveOptions {
+  skipIfValid?: boolean;
+  updateOverrides?: (overrides: ManualGraphOverrides) => void;
+}
+
+// Legacy stale statuses can be projected as valid, but remain replaceable on disk.
+function hasPublishedDelta(existing: FloorDelta | undefined, proseHash: string | undefined): boolean {
+  return !!proseHash && isFloorDeltaValid(existing) && existing.status === 'ok' && existing.proseHash === proseHash;
 }
 
 export interface GraphStorageOptions {
@@ -1471,6 +1483,10 @@ export class GraphStorage {
           const existing = map?.get(update.key);
           if (!existing) continue;
           if (update.expectedExtractedAt !== undefined && update.expectedExtractedAt !== existing.extractedAt) continue;
+          if (update.expectedStatus !== undefined && update.expectedStatus !== existing.status) continue;
+          if (update.expectedProseHash !== undefined && update.expectedProseHash !== existing.proseHash) continue;
+          if (update.expectedInputHash !== undefined && update.expectedInputHash !== existing.inputHash) continue;
+          if (hasPublishedDelta(existing, update.skipIfValidProseHash)) continue;
           existing.status = update.status;
           if (update.invalidateProseHash) existing.proseHash = '';
           if (update.errorMessage !== undefined) existing.errorMessage = update.errorMessage;
@@ -1707,13 +1723,20 @@ export class GraphStorage {
     });
   }
 
-  saveDelta(delta: FloorDelta, signal?: AbortSignal, shouldProceed?: () => boolean): Promise<void> {
-    return this.saveDeltas([delta], signal, shouldProceed);
+  saveDelta(delta: FloorDelta, signal: AbortSignal | undefined, shouldProceed: (() => boolean) | undefined, options: DeltaSaveOptions): Promise<boolean>;
+  saveDelta(delta: FloorDelta, signal?: AbortSignal, shouldProceed?: () => boolean): Promise<void>;
+  async saveDelta(delta: FloorDelta, signal?: AbortSignal, shouldProceed?: () => boolean, options?: DeltaSaveOptions): Promise<boolean | void> {
+    const written = await this.writeDeltas([delta], signal, shouldProceed, options);
+    if (options) return written;
   }
 
-  async saveDeltas(deltas: FloorDelta[], signal?: AbortSignal, shouldProceed?: () => boolean): Promise<void> {
+  async saveDeltas(deltas: FloorDelta[], signal?: AbortSignal, shouldProceed?: () => boolean, options?: { skipIfValid?: boolean }): Promise<void> {
+    await this.writeDeltas(deltas, signal, shouldProceed, options);
+  }
+
+  private async writeDeltas(deltas: FloorDelta[], signal?: AbortSignal, shouldProceed?: () => boolean, options?: DeltaSaveOptions): Promise<boolean> {
     signal?.throwIfAborted();
-    if (!deltas.length) return;
+    if (!deltas.length) return false;
     const deduped = [...new Map(deltas.map(delta => [delta.key, delta])).values()];
     const byChat = new Map<string, FloorDelta[]>();
     for (const delta of deduped) {
@@ -1722,39 +1745,40 @@ export class GraphStorage {
       byChat.set(delta.chatId, list);
     }
 
+    let written = false;
     for (const [chatId, chatDeltas] of byChat) {
-      await withChatLock(chatId, async () => {
+      const committed = await withChatLock(chatId, async () => {
         signal?.throwIfAborted();
-        if (shouldProceed && !shouldProceed()) return;
+        if (shouldProceed && !shouldProceed()) return null;
         const manifest = await this.ensureManifestUnlocked(chatId, signal);
-        const splitItems = chatDeltas.map(splitEmbeddings);
-
         const incomingByDeltaBucket = new Map<string, FloorDelta[]>();
-        const incomingVectorsByBucket = new Map<string, { replacedFloors: Set<string>; vectors: VectorRecord[] }>();
-
-        for (const { delta, embeddings } of splitItems) {
+        for (const delta of chatDeltas) {
           const dBucket = deltaBucket(delta.floorId);
           const dList = incomingByDeltaBucket.get(dBucket) ?? [];
           dList.push(delta);
           incomingByDeltaBucket.set(dBucket, dList);
-
-          const vBucket = vectorBucket(delta.floorId);
-          let vEntry = incomingVectorsByBucket.get(vBucket);
-          if (!vEntry) {
-            vEntry = { replacedFloors: new Set(), vectors: [] };
-            incomingVectorsByBucket.set(vBucket, vEntry);
-          }
-          vEntry.replacedFloors.add(`${delta.floorId}::${delta.swipeId}`);
-          vEntry.vectors.push(...embeddings);
         }
 
         const dirtyDeltaBuckets = new Map<string, FloorDelta[] | null>();
+        const incomingVectorsByBucket = new Map<string, { replacedFloors: Set<string>; vectors: VectorRecord[] }>();
         await Promise.all([...incomingByDeltaBucket.entries()].map(async ([bucket, incoming]) => {
           const existing = await this.readDeltaBucketUnlocked(chatId, manifest, bucket, signal);
           const map = new Map(existing.map(item => [item.key, item]));
-          for (const item of incoming) map.set(item.key, item);
-          dirtyDeltaBuckets.set(bucket, [...map.values()].sort(compareDeltas));
+          let dirty = false;
+          for (const item of incoming) {
+            if (options?.skipIfValid && hasPublishedDelta(map.get(item.key), item.proseHash)) continue;
+            const { delta, embeddings } = splitEmbeddings(item);
+            map.set(delta.key, delta);
+            dirty = true;
+            const vBucket = vectorBucket(delta.floorId);
+            const entry = incomingVectorsByBucket.get(vBucket) ?? { replacedFloors: new Set<string>(), vectors: [] };
+            entry.replacedFloors.add(`${delta.floorId}::${delta.swipeId}`);
+            entry.vectors.push(...embeddings);
+            incomingVectorsByBucket.set(vBucket, entry);
+          }
+          if (dirty) dirtyDeltaBuckets.set(bucket, [...map.values()].sort(compareDeltas));
         }));
+        if (!dirtyDeltaBuckets.size) return null;
 
         const dirtyVectorBuckets = new Map<string, VectorRecord[] | null>();
         await Promise.all([...incomingVectorsByBucket.entries()].map(async ([bucket, { replacedFloors, vectors }]) => {
@@ -1774,16 +1798,26 @@ export class GraphStorage {
           }
         }));
 
-        await this.commitChatChangesUnlocked({
+        let nextMeta: ChatMetaPayload | undefined;
+        if (options?.updateOverrides && manifest?.metaFile) {
+          const meta = await this.readMetaUnlocked(chatId, manifest, signal);
+          const before = JSON.stringify(meta.overrides);
+          options.updateOverrides(meta.overrides);
+          if (JSON.stringify(meta.overrides) !== before) nextMeta = meta;
+        }
+        return this.commitChatChangesUnlocked({
           chatId,
           baseManifest: manifest,
+          nextMeta,
           dirtyDeltaBuckets,
           dirtyVectorBuckets,
           signal,
           shouldProceed,
         });
       });
+      if (committed) written = true;
     }
+    return written;
   }
 
   async getOverrides(chatId: string): Promise<ManualGraphOverrides> {

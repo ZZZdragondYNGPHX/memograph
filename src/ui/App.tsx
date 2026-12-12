@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { MemoGraphController, MemoGraphRuntimeState } from '../types';
+import { hasOpenFocusDrawer } from './components/FocusDrawer';
 import type { GraphSelection } from './components/GraphCanvas';
 import { GraphSearchModal } from './components/GraphSearchModal';
 import { GeneralDomainView } from './domains/general/GeneralDomainView';
@@ -81,6 +82,12 @@ export function App({ controller }: AppProps) {
         if (searchOpen) {
           e.preventDefault();
           setSearchOpen(false);
+        } else if (
+          hasOpenFocusDrawer() ||
+          document.querySelector('#memograph-root [data-mg-focus-drawer="true"]')
+        ) {
+          // FocusDrawer captures Escape and closes itself; never close the workbench
+          return;
         } else if (selection) {
           e.preventDefault();
           setSelection(null);

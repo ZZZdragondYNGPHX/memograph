@@ -213,13 +213,13 @@ export interface MemoGraphController {
   extractPendingFloors(options?: { floorStart?: number; floorEnd?: number }): Promise<{ processed: number; failed: number; skipped?: number; cancelled?: boolean }>;
   reextractFloor(floorId: number): Promise<void>;
   cancelActiveJobs(): void;
-  runSimulationStep(options?: { mode?: 'ripple' | 'epoch'; timeAdvance?: FloorTimeMark; floorId?: number }): Promise<void>;
+  runSimulationStep(options?: { mode?: 'ripple' | 'epoch'; timeAdvance?: FloorTimeMark; floorId?: number; expectedBranch?: ReadonlyArray<{ floorId: number; swipeId: number }> }): Promise<void>;
   cancelSimulationJob(): void;
-  applySimulationOverride(action: SimulationOverrideAction): Promise<void>;
+  applySimulationOverride(action: SimulationOverrideAction, options?: { expectedBranch?: ReadonlyArray<{ floorId: number; swipeId: number }> }): Promise<void>;
   resetCurrentChatSimulation(): Promise<void>;
   runSimulationInjectionPreview(): Promise<SimulationInjectionSnapshot | null>;
   toggleSimulationForCurrentChat(enabled: boolean): Promise<void>;
-  applyCovenantAction?(action: CovenantAction): Promise<void>;
+  applyCovenantAction?(action: CovenantAction, options?: { expectedBranch?: ReadonlyArray<{ floorId: number; swipeId: number }> }): Promise<void>;
   createCovenantFromEvent?(eventId: string): Promise<void>;
   resolveContinuityAlert?(alertId: string, resolution: ContinuityAlertResolution, note?: string): Promise<void>;
   previewCognitiveStage?(queryOverride?: string): Promise<CognitiveStageSnapshot | null>;

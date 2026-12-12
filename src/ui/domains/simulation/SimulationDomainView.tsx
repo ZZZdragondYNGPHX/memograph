@@ -31,7 +31,14 @@ export function SimulationDomainView({ state, controller }: SimulationDomainView
   }
 
   if (state.simulationTab === 'covenants') {
-    return <CovenantStageView state={state} controller={controller} />;
+    return (
+      <CovenantStageView
+        state={state}
+        controller={controller}
+        perspective={perspective}
+        onPerspectiveChange={setPerspective}
+      />
+    );
   }
 
   if (!simEnabledForChat) {

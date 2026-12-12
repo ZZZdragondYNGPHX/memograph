@@ -13,7 +13,7 @@ ChronoWeave 是 SillyTavern 页面内的纯前端第三方扩展，由 `manifest
 | 模块 | 职责 |
 | --- | --- |
 | `src/index.ts` | 初始化控制器、挂载三域 UI、注册 `chronoweaveGenerateInterceptor`（及 `memographGenerateInterceptor` 兼容别名）、处理停用与卸载 |
-| `src/runtime/controller.ts` | 设置归一化、宿主事件监听（含 `MESSAGE_SWIPE_DELETED`、`GROUP_MEMBER_DRAFTED`）、抽取队列、连续性哨兵审计、异步世界脉搏推演调度、锁内人工覆盖写链、三通道统一视角生成拦截、多 Swipe 差分、章节压缩、备份导入导出与日志 |
+| `src/runtime/controller.ts` | 设置归一化（含 `manual_qr` / `auto_async` / `auto_previous` 三档触发模式）、宿主事件监听（含 `MESSAGE_SWIPE_DELETED`、`GROUP_MEMBER_DRAFTED`）、自动本楼/上楼抽取队列与锁内防覆写/防降级保护、连续性哨兵审计、异步世界脉搏推演调度、锁内人工覆盖写链、三通道统一视角生成拦截、多 Swipe 差分、章节压缩、备份导入导出与日志 |
 | `src/st/hostBridge.ts` | 宿主上下文、账号与玩家名解析、聊天标识、记忆/舞台/推演三通道 Prompt 管理（`memograph` / `chronoweave_stage` / `chronoweave_world`）、Token 计数与连接档案 |
 | `src/st/truncator.ts` | 生成类型感知的截断计划、受管正则维护（`[ChronoWeave] 远楼层隐藏不发送截断`）与请求副本裁剪 |
 | `src/st/mvuObserver.ts` | MVU 变量快照读取、差异计算与自动抽取等待 |
@@ -27,10 +27,10 @@ ChronoWeave 是 SillyTavern 页面内的纯前端第三方扩展，由 `manifest
 | `src/core/simulationRunner.ts` | 按模块开关裁剪 1–2 跳子图或全景态势（含认知差边、开放伏笔与候选 `STATE` 边），构建推演 Prompt 并严格解析校验 `SimulationTickRecord` |
 | `src/core/simulationInjector.ts` | 共享 `TurnStageContext` 视角/时间/秘密文本迷雾过滤、预算裁剪、推演时钟提示与 `ChronoWeave World Live` 编码 |
 | `src/core/localFileStore.ts` / `storage.ts` | SillyTavern `/api/files/*` 传输层、单一 `manifest` v2 解析器与原子提交（含 `covenantMetaFile`）、锁内覆盖合并、删 Swipe 原子清理、确定性损坏故障隔离与导入导出 |
-| `src/ui/shell/` | 三域分舱壳体（`WorkbenchShell`，含未裁决哨兵/待回应默契角标）、双浮层进度胶囊（`FloatingStatusLayer`）与星盘品牌徽标 |
-| `src/ui/domains/memory/` | 记忆域视图（含星图「默契与认知层」、节点一键「缔结为私人默契」、楼层、召回与舞台透视及 4 分段记忆规则） |
-| `src/ui/domains/simulation/` | 推演域视图（世界沙盘、独立可达的「默契与舞台」四面板、人物与势力、因果与事件、默契与推演策略） |
-| `src/ui/domains/general/` | 通用域视图（模型与渠道总览、防护与兼容、存储与备份、开发日志） |
+| `src/ui/shell/` & `components/` | 三域分舱壳体（`WorkbenchShell`，含未裁决哨兵/待回应默契角标）、统一独占子界面容器（`SubViewFrame`）、LIFO ESC 栈专注抽屉（`FocusDrawer`，桌面右滑/移动底部 Sheet）、双浮层进度胶囊与星盘品牌徽标 |
+| `src/ui/domains/memory/` | 记忆域视图（星图可折叠筛选弹层与「默契与认知层」、楼层/章节/单楼详情抽屉、召回透视与 Wire/舞台抽屉，以及「记忆规则」5 卡中枢 Hub 钻入抽取与触发/截断预算/检索模式/标签清洗/压缩治理子界面） |
+| `src/ui/domains/simulation/` | 推演域视图（世界沙盘与时光跃迁/天命/注入预览抽屉、轻量摘要化的「默契与舞台」/人物势力/因果事件列表与详情编辑抽屉、以及「推演策略」双子界面 Hub） |
+| `src/ui/domains/general/` | 通用域视图（模型渠道列表与抽屉编辑 +「外观与快捷按钮」子界面、防护模板主面 +「高级调优」子界面、存储与备份、开发日志） |
 
 ## 记忆与推演的单一真相契约
 

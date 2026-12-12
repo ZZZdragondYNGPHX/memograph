@@ -14,12 +14,10 @@ export function CompatGuardView({ settings, controller }: CompatGuardViewProps) 
   );
 
   return (
-    <div class="mg-page mg-page--narrow">
-      <LlmGuardSection
-        settings={settings}
-        activeExtractPreset={activeExtractPreset}
-        controller={controller}
-      />
-    </div>
+    <LlmGuardSection
+      settings={settings}
+      activeExtractPreset={activeExtractPreset}
+      controller={controller}
+    />
   );
 }

@@ -3,7 +3,6 @@ import { useState } from 'preact/hooks';
 import type {
   MemoGraphController,
   MemoGraphSettings,
-  TriggerMode,
   TruncationMode,
 } from '../../../types';
 
@@ -15,7 +14,6 @@ interface BudgetTriggerSectionProps {
 export function BudgetTriggerSection({ settings, controller }: BudgetTriggerSectionProps) {
   const [syncingRegex, setSyncingRegex] = useState(false);
   const [advancedBudgetOpen, setAdvancedBudgetOpen] = useState(false);
-  const [advancedTriggerOpen, setAdvancedTriggerOpen] = useState(false);
 
   return (
     <div class="mg-col" style={{ gap: '16px' }}>
@@ -438,186 +436,6 @@ export function BudgetTriggerSection({ settings, controller }: BudgetTriggerSect
                     }
                   />
                 </div>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Card 3: Extraction Trigger & MVU Waiting */}
-      <div class="mg-card" style={{ padding: '18px 20px' }}>
-        <h2 class="mg-section-heading" style={{ marginBottom: '2px' }}>
-          抽取触发与 MVU 协同
-        </h2>
-        <p class="mg-hint" style={{ margin: '0 0 14px' }}>
-          控制何时触发后台记忆抽取，以及与 MVU 变量插件的等待配合。
-        </p>
-
-        <div class="mg-form-grid">
-          <div class="mg-field">
-            <label class="mg-label">触发方式</label>
-            <select
-              class="mg-select"
-              value={settings.trigger.mode}
-              onChange={(e) =>
-                controller.updateSettings((prev) => ({
-                  ...prev,
-                  trigger: {
-                    ...prev.trigger,
-                    mode: (e.target as HTMLSelectElement).value as TriggerMode,
-                  },
-                }))
-              }
-            >
-              <option value="manual_qr">手动点击快捷按钮抽取（默认零干扰）</option>
-              <option value="auto_async">AI 回复后自动后台抽取</option>
-            </select>
-          </div>
-
-          <div class="mg-row-between">
-            <div>
-              <div class="mg-label">自动等待 MVU 写入完成</div>
-              <div class="mg-hint">
-                自动抽取前最多等待 {settings.trigger.mvuWaitTimeoutMs}ms
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.trigger.autoWaitMvu}
-              class={`mg-switch ${settings.trigger.autoWaitMvu ? 'mg-switch--on' : ''}`}
-              onClick={() =>
-                controller.updateSettings((prev) => ({
-                  ...prev,
-                  trigger: {
-                    ...prev.trigger,
-                    autoWaitMvu: !prev.trigger.autoWaitMvu,
-                  },
-                }))
-              }
-            >
-              <span class="mg-switch-thumb" />
-            </button>
-          </div>
-        </div>
-
-        <div class="mg-guard-collapse" style={{ marginTop: '14px' }}>
-          <button
-            type="button"
-            class="mg-guard-collapse-head"
-            aria-expanded={advancedTriggerOpen}
-            onClick={() => setAdvancedTriggerOpen((v) => !v)}
-          >
-            <div class="mg-row" style={{ gap: '8px' }}>
-              {advancedTriggerOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-              <SlidersHorizontal size={14} style={{ color: 'var(--mg-event)' }} />
-              <span class="mg-guard-collapse-title">进阶触发与 MVU 等待参数</span>
-            </div>
-            <span class="mg-badge">
-              {settings.trigger.extractUserFloors ? '单抽用户楼' : '合抽用户楼'}
-            </span>
-          </button>
-
-          {advancedTriggerOpen && (
-            <div class="mg-guard-collapse-body">
-              <div class="mg-form-grid">
-                <div class="mg-row-between mg-form-span-2">
-                  <div>
-                    <div class="mg-label">单独抽取用户消息楼层</div>
-                    <div class="mg-hint">
-                      默认关闭（用户发言会随下一楼 AI 回复一并抽取，更省次数）。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={settings.trigger.extractUserFloors}
-                    class={`mg-switch ${
-                      settings.trigger.extractUserFloors ? 'mg-switch--on' : ''
-                    }`}
-                    onClick={() =>
-                      controller.updateSettings((prev) => ({
-                        ...prev,
-                        trigger: {
-                          ...prev.trigger,
-                          extractUserFloors: !prev.trigger.extractUserFloors,
-                        },
-                      }))
-                    }
-                  >
-                    <span class="mg-switch-thumb" />
-                  </button>
-                </div>
-
-                <div class="mg-field">
-                  <label class="mg-label">MVU 等待上限（ms）</label>
-                  <input
-                    type="number"
-                    min={1000}
-                    max={30000}
-                    step={500}
-                    class="mg-input mg-mono"
-                    value={settings.trigger.mvuWaitTimeoutMs}
-                    onInput={(e) =>
-                      controller.updateSettings((prev) => ({
-                        ...prev,
-                        trigger: {
-                          ...prev.trigger,
-                          mvuWaitTimeoutMs: Math.min(
-                            30000,
-                            Math.max(1000, Number((e.target as HTMLInputElement).value) || 8000),
-                          ),
-                        },
-                      }))
-                    }
-                  />
-                </div>
-
-                <div class="mg-field">
-                  <label class="mg-label">MVU 后续变更处理</label>
-                  <select
-                    class="mg-select"
-                    value={settings.trigger.mvuChangeAction}
-                    onChange={(e) =>
-                      controller.updateSettings((prev) => ({
-                        ...prev,
-                        trigger: {
-                          ...prev.trigger,
-                          mvuChangeAction: (e.target as HTMLSelectElement)
-                            .value as MemoGraphSettings['trigger']['mvuChangeAction'],
-                        },
-                      }))
-                    }
-                  >
-                    <option value="mark_stale">仅标记，不自动重抽</option>
-                    <option value="debounce_auto">防抖后自动同步重抽</option>
-                  </select>
-                </div>
-
-                {settings.trigger.mvuChangeAction === 'debounce_auto' && (
-                  <div class="mg-field">
-                    <label class="mg-label">重抽防抖间隔（秒）</label>
-                    <input
-                      type="number"
-                      min={2}
-                      max={60}
-                      class="mg-input mg-mono"
-                      value={settings.trigger.mvuDebounceSec}
-                      onInput={(e) =>
-                        controller.updateSettings((prev) => ({
-                          ...prev,
-                          trigger: {
-                            ...prev.trigger,
-                            mvuDebounceSec: Math.min(
-                              60,
-                              Math.max(2, Number((e.target as HTMLInputElement).value) || 8),
-                            ),
-                          },
-                        }))
-                      }
-                    />
-                  </div>
-                )}
               </div>
             </div>
           )}

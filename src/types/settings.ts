@@ -147,7 +147,27 @@ export interface CleanResult {
 }
 
 export type TruncationMode = 'regex' | 'interceptor' | 'disabled';
-export type TriggerMode = 'manual_qr' | 'auto_async';
+export type TriggerMode = 'manual_qr' | 'auto_async' | 'auto_previous';
+
+export function isAutoTriggerMode(mode: TriggerMode): boolean {
+  return mode === 'auto_async' || mode === 'auto_previous';
+}
+
+export function normalizeTriggerSettings(raw: unknown): MemoGraphSettings['trigger'] {
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const { mode, autoWaitMvu, mvuWaitTimeoutMs, mvuChangeAction, mvuDebounceSec, extractUserFloors } = value;
+  return {
+    mode: mode === 'auto_async' || mode === 'auto_previous' ? mode : 'manual_qr',
+    autoWaitMvu: typeof autoWaitMvu === 'boolean' ? autoWaitMvu : true,
+    mvuWaitTimeoutMs: typeof mvuWaitTimeoutMs === 'number' && Number.isInteger(mvuWaitTimeoutMs)
+      ? Math.min(30_000, Math.max(1000, mvuWaitTimeoutMs)) : 8000,
+    mvuChangeAction: mvuChangeAction === 'debounce_auto' ? mvuChangeAction : 'mark_stale',
+    mvuDebounceSec: typeof mvuDebounceSec === 'number' && Number.isInteger(mvuDebounceSec)
+      ? Math.min(60, Math.max(2, mvuDebounceSec)) : 8,
+    extractUserFloors: typeof extractUserFloors === 'boolean' ? extractUserFloors : false,
+  };
+}
+
 export type ManuscriptTheme = 'warm_parchment' | 'night_study';
 
 export type EpistemicGuardMode = 'off' | 'advisory' | 'strict';
@@ -479,14 +499,7 @@ export function createDefaultSettings(): MemoGraphSettings {
       injectDepth: 1,
       injectRole: 'system',
     },
-    trigger: {
-      mode: 'manual_qr',
-      autoWaitMvu: true,
-      mvuWaitTimeoutMs: 8000,
-      mvuChangeAction: 'mark_stale',
-      mvuDebounceSec: 8,
-      extractUserFloors: false,
-    },
+    trigger: normalizeTriggerSettings(undefined),
     developer: {
       debugLogging: false,
       mirrorToConsole: true,

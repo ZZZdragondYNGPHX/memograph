@@ -3,13 +3,12 @@ import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Clock,
   CornerDownRight,
   ExternalLink,
+  FileText,
   Loader2,
   Play,
   RefreshCw,
@@ -29,6 +28,7 @@ import type {
   TimeSlot,
   TruncationPlan,
 } from '../../types';
+import { FocusDrawer } from './FocusDrawer';
 import { DELTA_STATUS_LABELS, FLOOR_ZONE_LABELS, JOB_STAGE_LABELS } from './labels';
 
 interface ChronicleViewProps {
@@ -46,6 +46,8 @@ interface ChronicleViewProps {
 const PAGE_SIZE = 50;
 const TIME_SLOTS: readonly TimeSlot[] = ['晨', '午', '暮', '夜'];
 
+type ChronicleDrawerMode = 'batch' | 'chapters' | 'floor' | null;
+
 export function ChronicleView({
   chatId,
   chronicle,
@@ -60,6 +62,9 @@ export function ChronicleView({
   const [zoneFilter, setZoneFilter] = useState<FloorZone | 'all'>('all');
   const [onlyNeedsAction, setOnlyNeedsAction] = useState(false);
   const [syncingRegex, setSyncingRegex] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState<ChronicleDrawerMode>(null);
+
+  // Batch extraction state
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchFloorStart, setBatchFloorStart] = useState('');
   const [batchFloorEnd, setBatchFloorEnd] = useState('');
@@ -67,11 +72,15 @@ export function ChronicleView({
     level: 'success' | 'info' | 'warning' | 'error';
     text: string;
   } | null>(null);
+
+  // Pagination & floor jump
   const [page, setPage] = useState(1);
   const [jumpInput, setJumpInput] = useState('');
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
   const [highlightedFloorId, setHighlightedFloorId] = useState<number | null>(null);
-  const [editingTimeTarget, setEditingTimeTarget] = useState<{
+
+  // Single-floor detail & time mark drawer state
+  const [detailTarget, setDetailTarget] = useState<{
     key: string;
     floorId: number;
     swipeId: number;
@@ -79,7 +88,7 @@ export function ChronicleView({
     speaker: string;
     rawText: string;
   } | null>(null);
-  const editingTimeKey = editingTimeTarget?.key ?? null;
+  const [detailTextTab, setDetailTextTab] = useState<'cleaned' | 'raw'>('cleaned');
   const [timeDaysInput, setTimeDaysInput] = useState('');
   const [timeSlotInput, setTimeSlotInput] = useState<TimeSlot | ''>('');
   const [timeJumpInput, setTimeJumpInput] = useState('');
@@ -87,38 +96,60 @@ export function ChronicleView({
   const [timeMarkSaving, setTimeMarkSaving] = useState(false);
   const [timeMarkError, setTimeMarkError] = useState<string | null>(null);
 
-  const resetTimeMarkEditor = () => {
-    setEditingTimeTarget(null);
+  const mountedRef = useRef(true);
+  const chatIdRef = useRef(chatId);
+  chatIdRef.current = chatId;
+  const chatSeqRef = useRef(0);
+  const drawerSessionRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const resetFloorDetailDrawer = () => {
+    drawerSessionRef.current += 1;
+    setDetailTarget(null);
     setTimeDaysInput('');
     setTimeSlotInput('');
     setTimeJumpInput('');
     setTimeAnchorInput('');
     setTimeMarkError(null);
     setTimeMarkSaving(false);
+    setActiveDrawer((curr) => (curr === 'floor' ? null : curr));
   };
 
-  useEffect(() => {
-    resetTimeMarkEditor();
-  }, [chatId]);
-
-  useEffect(() => {
-    if (!editingTimeTarget) return;
-    const current = chronicle.find(
-      (item) =>
-        item.floorId === editingTimeTarget.floorId && item.swipeId === editingTimeTarget.swipeId,
+  const activeDetailItem = useMemo(() => {
+    if (!detailTarget) return null;
+    return (
+      chronicle.find(
+        (item) =>
+          item.floorId === detailTarget.floorId && item.swipeId === detailTarget.swipeId,
+      ) ?? null
     );
-    if (
-      !current ||
-      current.status !== 'ok' ||
-      current.role !== editingTimeTarget.role ||
-      current.speaker !== editingTimeTarget.speaker ||
-      current.rawText !== editingTimeTarget.rawText
-    ) {
-      resetTimeMarkEditor();
-    }
-  }, [chronicle, editingTimeTarget]);
+  }, [chronicle, detailTarget]);
 
-  const [chaptersExpanded, setChaptersExpanded] = useState(true);
+  // Guard against stale floor identity while drawer is open
+  useEffect(() => {
+    if (!detailTarget) return;
+    if (
+      !activeDetailItem ||
+      activeDetailItem.role !== detailTarget.role ||
+      activeDetailItem.speaker !== detailTarget.speaker ||
+      activeDetailItem.rawText !== detailTarget.rawText
+    ) {
+      resetFloorDetailDrawer();
+    }
+  }, [activeDetailItem, detailTarget]);
+
+  const detailCleanPreview = useMemo(() => {
+    if (!activeDetailItem) return null;
+    return controller.previewTagCleaning(activeDetailItem.rawText);
+  }, [controller, activeDetailItem]);
+
+  // Chapter arc summary state
   const [rangeTouched, setRangeTouched] = useState(false);
   const [regeneratingChapterId, setRegeneratingChapterId] = useState<string | null>(null);
   const [deletingChapterId, setDeletingChapterId] = useState<string | null>(null);
@@ -133,6 +164,10 @@ export function ChronicleView({
         (a, b) => a.floorStart - b.floorStart || a.floorEnd - b.floorEnd,
       ),
     [chapters],
+  );
+  const staleChapterCount = useMemo(
+    () => sortedChapters.filter((ch) => ch.status === 'stale').length,
+    [sortedChapters],
   );
 
   const suggestedChapterRange = useMemo(() => {
@@ -158,6 +193,8 @@ export function ChronicleView({
   const [chapterEndInput, setChapterEndInput] = useState(() =>
     String(suggestedChapterRange.end),
   );
+  const suggestedChapterRangeRef = useRef(suggestedChapterRange);
+  suggestedChapterRangeRef.current = suggestedChapterRange;
 
   useEffect(() => {
     if (!rangeTouched) {
@@ -170,6 +207,29 @@ export function ChronicleView({
   const floorCardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const pendingScrollFloorRef = useRef<number | null>(null);
   const pendingJumpAfterResetRef = useRef<number | null>(null);
+
+  // Full chat-scoped state reset & async sequence guard on chat switch
+  useEffect(() => {
+    chatSeqRef.current += 1;
+    resetFloorDetailDrawer();
+    setActiveDrawer(null);
+    setBatchRunning(false);
+    setBatchFloorStart('');
+    setBatchFloorEnd('');
+    setBatchFeedback(null);
+    setRangeTouched(false);
+    setChapterStartInput(String(suggestedChapterRangeRef.current.start));
+    setChapterEndInput(String(suggestedChapterRangeRef.current.end));
+    setChapterFeedback(null);
+    setRegeneratingChapterId(null);
+    setDeletingChapterId(null);
+    setPage(1);
+    setJumpInput('');
+    setJumpFeedback(null);
+    setHighlightedFloorId(null);
+    pendingScrollFloorRef.current = null;
+    pendingJumpAfterResetRef.current = null;
+  }, [chatId]);
 
   const activeJobByFloor = useMemo(() => {
     const map = new Map<number, ExtractionJobInfo>();
@@ -238,7 +298,7 @@ export function ChronicleView({
         return true;
       })
       .slice()
-      .reverse(); // Latest floors on top for convenient operations
+      .reverse();
   }, [chronicle, zoneFilter, onlyNeedsAction, extractUserFloors, includeFloor0InGraph]);
 
   const totalPages = Math.max(1, Math.ceil(filteredFloors.length / PAGE_SIZE));
@@ -257,7 +317,6 @@ export function ChronicleView({
     return filteredFloors.slice(start, start + PAGE_SIZE);
   }, [filteredFloors, currentPage]);
 
-  // Complete jump after resetting filters when target floor existed in another zone
   useEffect(() => {
     const targetFloor = pendingJumpAfterResetRef.current;
     if (targetFloor === null) return;
@@ -270,7 +329,6 @@ export function ChronicleView({
     setHighlightedFloorId(targetFloor);
   }, [filteredFloors]);
 
-  // Scroll jumped floor into view and clear highlight after brief emphasis
   useEffect(() => {
     if (highlightedFloorId === null) return;
     if (pendingScrollFloorRef.current === highlightedFloorId) {
@@ -370,11 +428,13 @@ export function ChronicleView({
     const parsed = parseBatchRange();
     if (!parsed.ok) return;
     const { range } = parsed;
+    const opChatSeq = chatSeqRef.current;
 
     setBatchRunning(true);
     setBatchFeedback(null);
     try {
       const res = await controller.extractPendingFloors(range);
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       const skipped = res.skipped ?? 0;
       const cancelled = Boolean(res.cancelled);
       const rangeTag = range
@@ -403,12 +463,15 @@ export function ChronicleView({
         });
       }
     } catch (err) {
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       setBatchFeedback({
         level: 'error',
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setBatchRunning(false);
+      if (mountedRef.current && chatSeqRef.current === opChatSeq) {
+        setBatchRunning(false);
+      }
     }
   };
 
@@ -417,7 +480,9 @@ export function ChronicleView({
     try {
       await controller.syncTruncationRegexNow();
     } finally {
-      setSyncingRegex(false);
+      if (mountedRef.current) {
+        setSyncingRegex(false);
+      }
     }
   };
 
@@ -441,9 +506,11 @@ export function ChronicleView({
       });
       return;
     }
+    const opChatSeq = chatSeqRef.current;
     setChapterFeedback(null);
     try {
       const chapter = await controller.generateChapterSummary(start, end);
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       if (chapter) {
         setRangeTouched(false);
         setChapterFeedback({
@@ -457,6 +524,7 @@ export function ChronicleView({
         });
       }
     } catch (err) {
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       setChapterFeedback({
         level: 'error',
         text: err instanceof Error ? err.message : String(err),
@@ -465,12 +533,14 @@ export function ChronicleView({
   };
 
   const handleRegenerateChapter = async (ch: ChapterSummaryNode) => {
+    const opChatSeq = chatSeqRef.current;
     setRegeneratingChapterId(ch.id);
     setChapterFeedback(null);
     try {
       const updated = await controller.generateChapterSummary(ch.floorStart, ch.floorEnd, {
         force: true,
       });
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       if (updated) {
         setChapterFeedback({
           level: 'success',
@@ -483,49 +553,54 @@ export function ChronicleView({
         });
       }
     } catch (err) {
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       setChapterFeedback({
         level: 'error',
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setRegeneratingChapterId(null);
+      if (mountedRef.current && chatSeqRef.current === opChatSeq) {
+        setRegeneratingChapterId(null);
+      }
     }
   };
 
   const handleDeleteChapter = async (ch: ChapterSummaryNode) => {
+    const opChatSeq = chatSeqRef.current;
     setDeletingChapterId(ch.id);
     setChapterFeedback(null);
     try {
       await controller.deleteChapterSummary(ch.id);
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       setRangeTouched(false);
       setChapterFeedback({
         level: 'info',
         text: `已删除章节弧「${ch.title}」（f${ch.floorStart} ~ f${ch.floorEnd}）`,
       });
     } catch (err) {
+      if (!mountedRef.current || chatSeqRef.current !== opChatSeq) return;
       setChapterFeedback({
         level: 'error',
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setDeletingChapterId(null);
+      if (mountedRef.current && chatSeqRef.current === opChatSeq) {
+        setDeletingChapterId(null);
+      }
     }
   };
 
-  const matchesEditingTarget = (item: FloorChronicleItem) =>
-    editingTimeTarget !== null &&
-    editingTimeTarget.key === `${chatId ?? ''}:${item.floorId}:${item.swipeId}` &&
-    editingTimeTarget.role === item.role &&
-    editingTimeTarget.speaker === item.speaker &&
-    editingTimeTarget.rawText === item.rawText;
+  const matchesDetailTarget = (item: FloorChronicleItem) =>
+    detailTarget !== null &&
+    detailTarget.key === `${chatId ?? ''}:${item.floorId}:${item.swipeId}` &&
+    detailTarget.role === item.role &&
+    detailTarget.speaker === item.speaker &&
+    detailTarget.rawText === item.rawText;
 
-  const toggleTimeMarkEditor = (item: FloorChronicleItem) => {
+  const openFloorDetailDrawer = (item: FloorChronicleItem) => {
+    drawerSessionRef.current += 1;
     const key = `${chatId ?? ''}:${item.floorId}:${item.swipeId}`;
-    if (editingTimeKey === key) {
-      resetTimeMarkEditor();
-      return;
-    }
-    setEditingTimeTarget({
+    setDetailTarget({
       key,
       floorId: item.floorId,
       swipeId: item.swipeId,
@@ -533,17 +608,20 @@ export function ChronicleView({
       speaker: item.speaker,
       rawText: item.rawText,
     });
+    setDetailTextTab('cleaned');
     setTimeDaysInput(item.timeMark?.days !== undefined ? String(item.timeMark.days) : '');
     setTimeSlotInput(item.timeMark?.slot ?? '');
     setTimeJumpInput(item.timeMark?.jump ?? '');
     setTimeAnchorInput(item.timeMark?.anchor ?? '');
     setTimeMarkError(null);
+    setTimeMarkSaving(false);
+    setActiveDrawer('floor');
   };
 
   const handleSaveTimeMark = async (item: FloorChronicleItem, e?: Event) => {
     e?.preventDefault();
-    if (!matchesEditingTarget(item)) {
-      resetTimeMarkEditor();
+    if (!matchesDetailTarget(item)) {
+      resetFloorDetailDrawer();
       return;
     }
     const jump = timeJumpInput.trim();
@@ -568,6 +646,8 @@ export function ChronicleView({
       mark.anchor = anchor;
     }
 
+    const opSession = drawerSessionRef.current;
+    const opChatId = chatId;
     setTimeMarkSaving(true);
     setTimeMarkError(null);
     try {
@@ -577,19 +657,32 @@ export function ChronicleView({
         swipeId: item.swipeId,
         mark: Object.keys(mark).length > 0 ? mark : null,
       });
-      resetTimeMarkEditor();
     } catch (err) {
-      setTimeMarkError(err instanceof Error ? err.message : String(err));
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeMarkError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setTimeMarkSaving(false);
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeMarkSaving(false);
+      }
     }
   };
 
   const handleClearTimeMark = async (item: FloorChronicleItem) => {
-    if (!matchesEditingTarget(item)) {
-      resetTimeMarkEditor();
+    if (!matchesDetailTarget(item)) {
+      resetFloorDetailDrawer();
       return;
     }
+    const opSession = drawerSessionRef.current;
+    const opChatId = chatId;
     setTimeMarkSaving(true);
     setTimeMarkError(null);
     try {
@@ -599,19 +692,42 @@ export function ChronicleView({
         swipeId: item.swipeId,
         mark: null,
       });
-      resetTimeMarkEditor();
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeDaysInput('');
+        setTimeSlotInput('');
+        setTimeJumpInput('');
+        setTimeAnchorInput('');
+      }
     } catch (err) {
-      setTimeMarkError(err instanceof Error ? err.message : String(err));
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeMarkError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setTimeMarkSaving(false);
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeMarkSaving(false);
+      }
     }
   };
 
   const handleResetTimeMark = async (item: FloorChronicleItem) => {
-    if (!matchesEditingTarget(item)) {
-      resetTimeMarkEditor();
+    if (!matchesDetailTarget(item)) {
+      resetFloorDetailDrawer();
       return;
     }
+    const opSession = drawerSessionRef.current;
+    const opChatId = chatId;
     setTimeMarkSaving(true);
     setTimeMarkError(null);
     try {
@@ -620,11 +736,33 @@ export function ChronicleView({
         floorId: item.floorId,
         swipeId: item.swipeId,
       });
-      resetTimeMarkEditor();
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        const fallback = item.extractedTimeMark;
+        setTimeDaysInput(fallback?.days !== undefined ? String(fallback.days) : '');
+        setTimeSlotInput(fallback?.slot ?? '');
+        setTimeJumpInput(fallback?.jump ?? '');
+        setTimeAnchorInput(fallback?.anchor ?? '');
+      }
     } catch (err) {
-      setTimeMarkError(err instanceof Error ? err.message : String(err));
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeMarkError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setTimeMarkSaving(false);
+      if (
+        mountedRef.current &&
+        chatIdRef.current === opChatId &&
+        drawerSessionRef.current === opSession
+      ) {
+        setTimeMarkSaving(false);
+      }
     }
   };
 
@@ -651,7 +789,7 @@ export function ChronicleView({
       return (
         <span
           class="mg-badge mg-badge--muted mg-floor-clock mg-floor-clock--overridden"
-          title="已人工清空本楼时间标桩，可点击「标桩」重新设置或恢复默认"
+          title="已人工清空本楼时间标桩，可在详情抽屉重新设置或恢复默认"
         >
           <Clock size={11} />
           <span>标桩已清 · 已修正</span>
@@ -707,10 +845,7 @@ export function ChronicleView({
     }
     if (isFloor0Excluded(item)) {
       return (
-        <span
-          class="mg-badge mg-badge--muted"
-          title="已在设置中关闭第 0 楼入图"
-        >
+        <span class="mg-badge mg-badge--muted" title="已在设置中关闭第 0 楼入图">
           未纳入图谱
         </span>
       );
@@ -731,380 +866,130 @@ export function ChronicleView({
     return <span class="mg-badge">{FLOOR_ZONE_LABELS[zone]}</span>;
   };
 
+  const hasJumpInput = timeJumpInput.trim() !== '';
+
   return (
     <div class="mg-page">
-      {/* Top Summary Metrics */}
-      <div class="mg-metrics-grid">
-        <div class="mg-metric-card">
-          <span class="mg-metric-label">总楼层</span>
-          <span class="mg-metric-value">{metrics.total}</span>
-        </div>
-        <div class="mg-metric-card">
-          <span class="mg-metric-label" style={{ color: 'var(--mg-entity)' }}>
-            活跃发送窗
-          </span>
-          <span class="mg-metric-value" style={{ color: 'var(--mg-entity)' }}>
-            {metrics.active}
-          </span>
-        </div>
-        <div class="mg-metric-card">
-          <span class="mg-metric-label" style={{ color: 'var(--mg-loop)' }}>
-            截断桥接区
-          </span>
-          <span class="mg-metric-value" style={{ color: 'var(--mg-loop)' }}>
-            {metrics.bridge}
-          </span>
-        </div>
-        <div class="mg-metric-card">
-          <span class="mg-metric-label" style={{ color: 'var(--mg-event)' }}>
-            远期图谱区
-          </span>
-          <span class="mg-metric-value" style={{ color: 'var(--mg-event)' }}>
-            {metrics.far}
-          </span>
-        </div>
-        <div class="mg-metric-card">
-          <span class="mg-metric-label" style={{ color: 'var(--mg-success)' }}>
-            已抽取入图
-          </span>
-          <span class="mg-metric-value" style={{ color: 'var(--mg-success)' }}>
-            {metrics.extracted}
-          </span>
-        </div>
-      </div>
-
-      {/* Batch Actions & Zone Filters */}
-      <div class="mg-toolbar">
-        <div class="mg-toolbar-group">
-          <div class="mg-batch-range" aria-label="批量补抽楼层区间">
-            <span class="mg-hint">区间</span>
-            <label class="mg-row" style={{ gap: '4px' }}>
-              <span class="mg-mono mg-hint">f</span>
-              <input
-                type="number"
-                min={0}
-                step={1}
-                inputMode="numeric"
-                placeholder="起"
-                aria-label="补抽起始楼层"
-                class="mg-input mg-mono mg-batch-range-input"
-                value={batchFloorStart}
-                disabled={batchRunning}
-                onInput={(e) => setBatchFloorStart((e.target as HTMLInputElement).value)}
-              />
-            </label>
-            <span class="mg-mono mg-hint">~</span>
-            <label class="mg-row" style={{ gap: '4px' }}>
-              <span class="mg-mono mg-hint">f</span>
-              <input
-                type="number"
-                min={0}
-                step={1}
-                inputMode="numeric"
-                placeholder="止"
-                aria-label="补抽结束楼层"
-                class="mg-input mg-mono mg-batch-range-input"
-                value={batchFloorEnd}
-                disabled={batchRunning}
-                onInput={(e) => setBatchFloorEnd((e.target as HTMLInputElement).value)}
-              />
-            </label>
+      {/* Compact Stats Strip + Filters + Drawer Action Triggers */}
+      <div class="mg-compact-header-card">
+        <div class="mg-stat-strip" aria-label="楼层分区统计">
+          <div class="mg-stat-item">
+            <span class="mg-stat-label">总楼层</span>
+            <strong class="mg-stat-val mg-mono">{metrics.total}</strong>
           </div>
-
-          <button
-            type="button"
-            class="mg-btn mg-btn--accent"
-            disabled={
-              batchRunning ||
-              chronicle.length === 0 ||
-              (metrics.pendingNeedsWork === 0 && !hasBatchRangeInput)
-            }
-            onClick={handleBatchExtract}
-          >
-            {batchRunning ? <Loader2 size={14} class="mg-spin" /> : <Play size={14} />}
-            {batchRunning
-              ? '补抽运行中…'
-              : hasBatchRangeInput
-                ? '按区间补抽'
-                : `批量补抽 (${metrics.pendingNeedsWork})`}
-          </button>
-
-          {(batchRunning || activeJobs.length > 0) && (
-            <button
-              type="button"
-              class="mg-btn mg-btn--danger mg-batch-cancel-btn"
-              onClick={() => controller.cancelActiveJobs()}
-            >
-              <Square size={13} />
-              暂停/取消{activeJobs.length > 0 ? ` (${activeJobs.length})` : ''}
-            </button>
-          )}
-
-          <button
-            type="button"
-            class="mg-btn"
-            disabled={syncingRegex}
-            onClick={handleSyncRegex}
-          >
-            <Scissors size={14} />
-            {syncingRegex ? '同步中…' : '一键同步截断正则'}
-          </button>
+          <div class="mg-stat-item">
+            <span class="mg-stat-label" style={{ color: 'var(--mg-entity)' }}>
+              活跃窗
+            </span>
+            <strong class="mg-stat-val mg-mono" style={{ color: 'var(--mg-entity)' }}>
+              {metrics.active}
+            </strong>
+          </div>
+          <div class="mg-stat-item">
+            <span class="mg-stat-label" style={{ color: 'var(--mg-loop)' }}>
+              连续桥
+            </span>
+            <strong class="mg-stat-val mg-mono" style={{ color: 'var(--mg-loop)' }}>
+              {metrics.bridge}
+            </strong>
+          </div>
+          <div class="mg-stat-item">
+            <span class="mg-stat-label" style={{ color: 'var(--mg-event)' }}>
+              远期图谱
+            </span>
+            <strong class="mg-stat-val mg-mono" style={{ color: 'var(--mg-event)' }}>
+              {metrics.far}
+            </strong>
+          </div>
+          <div class="mg-stat-item">
+            <span class="mg-stat-label" style={{ color: 'var(--mg-success)' }}>
+              已入图
+            </span>
+            <strong class="mg-stat-val mg-mono" style={{ color: 'var(--mg-success)' }}>
+              {metrics.extracted}
+            </strong>
+          </div>
         </div>
 
-        <div class="mg-toolbar-group">
-          {(['all', 'active', 'bridge', 'far', 'hidden'] as const).map((z) => (
+        <div class="mg-compact-toolbar-row">
+          <div class="mg-toolbar-group">
+            {(['all', 'active', 'bridge', 'far', 'hidden'] as const).map((z) => (
+              <button
+                key={z}
+                type="button"
+                class={`mg-chip ${zoneFilter === z ? 'mg-chip--active' : ''}`}
+                onClick={() => {
+                  setZoneFilter(z);
+                  setPage(1);
+                  setJumpFeedback(null);
+                }}
+              >
+                {z === 'all' ? '全部分区' : FLOOR_ZONE_LABELS[z]}
+              </button>
+            ))}
             <button
-              key={z}
               type="button"
-              class={`mg-chip ${zoneFilter === z ? 'mg-chip--active' : ''}`}
+              class={`mg-chip ${onlyNeedsAction ? 'mg-chip--event-active' : ''}`}
               onClick={() => {
-                setZoneFilter(z);
+                setOnlyNeedsAction((v) => !v);
                 setPage(1);
                 setJumpFeedback(null);
               }}
             >
-              {z === 'all' ? '全部分区' : FLOOR_ZONE_LABELS[z]}
+              仅看待处理
             </button>
-          ))}
-          <button
-            type="button"
-            class={`mg-chip ${onlyNeedsAction ? 'mg-chip--event-active' : ''}`}
-            onClick={() => {
-              setOnlyNeedsAction((v) => !v);
-              setPage(1);
-              setJumpFeedback(null);
-            }}
-          >
-            仅看待处理
-          </button>
-        </div>
-
-        <div class="mg-toolbar-note">
-          <div class="mg-hint">
-            留空补抽全部未同步楼层；填起止楼层可分批处理，中止后再次点击会自动跳过已完成楼层。
           </div>
-          {batchFeedback && (
-            <div
-              class={`mg-alert ${
-                batchFeedback.level === 'error'
-                  ? 'mg-alert--danger'
-                  : batchFeedback.level === 'warning'
-                    ? 'mg-alert--warning'
-                    : batchFeedback.level === 'success'
-                      ? 'mg-alert--success'
-                      : 'mg-alert--info'
-              }`}
-              style={{ padding: '7px 11px', fontSize: '12px' }}
+
+          <div class="mg-toolbar-group">
+            <button
+              type="button"
+              class="mg-btn mg-btn--sm mg-btn--accent"
+              onClick={() => setActiveDrawer('batch')}
             >
-              <span>{batchFeedback.text}</span>
-            </div>
-          )}
-        </div>
-      </div>
+              {batchRunning ? <Loader2 size={13} class="mg-spin" /> : <Play size={13} />}
+              区间补抽
+              {metrics.pendingNeedsWork > 0 && (
+                <span class="mg-mono" style={{ opacity: 0.9 }}>
+                  ({metrics.pendingNeedsWork})
+                </span>
+              )}
+            </button>
 
-      {/* Chapter Arc Archive Card (Append-only) */}
-      <div class="mg-card mg-chapter-panel">
-        <button
-          type="button"
-          class="mg-chapter-header"
-          aria-expanded={chaptersExpanded}
-          onClick={() => setChaptersExpanded((v) => !v)}
-        >
-          <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
-            <BookOpen size={15} style={{ color: 'var(--mg-loop)', flexShrink: 0 }} />
-            <span class="mg-serif" style={{ fontSize: '14.5px', fontWeight: 700 }}>
-              章节弧汇总
-            </span>
-            <span class="mg-badge mg-mono">{sortedChapters.length} 章</span>
-            {sortedChapters.some((ch) => ch.status === 'stale') && (
-              <span class="mg-badge mg-badge--warning">
-                含已过期 ({sortedChapters.filter((ch) => ch.status === 'stale').length})
-              </span>
-            )}
-            {compactingChapter && (
-              <span class="mg-badge mg-badge--loop">
-                <Loader2 size={11} class="mg-spin" />
-                正在生成章节弧…
-              </span>
-            )}
-          </div>
-          <span class="mg-row mg-hint" style={{ gap: '4px', flexShrink: 0 }}>
-            <span>{chaptersExpanded ? '收起' : '展开'}</span>
-            {chaptersExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          </span>
-        </button>
-
-        {chaptersExpanded && (
-          <div class="mg-chapter-body">
-            {/* Manual Generation Bar */}
-            <form class="mg-chapter-generator" onSubmit={handleGenerateChapter}>
-              <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
-                <span class="mg-hint">楼层区间</span>
-                <label class="mg-row" style={{ gap: '4px' }}>
-                  <span class="mg-mono mg-hint">f</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={1}
-                    inputMode="numeric"
-                    aria-label="起始楼层"
-                    class="mg-input mg-mono mg-chapter-range-input"
-                    value={chapterStartInput}
-                    disabled={compactingChapter || chronicle.length === 0}
-                    onInput={(e) => {
-                      setChapterStartInput((e.target as HTMLInputElement).value);
-                      setRangeTouched(true);
-                    }}
-                  />
-                </label>
-                <span class="mg-mono mg-hint">~</span>
-                <label class="mg-row" style={{ gap: '4px' }}>
-                  <span class="mg-mono mg-hint">f</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={1}
-                    inputMode="numeric"
-                    aria-label="结束楼层"
-                    class="mg-input mg-mono mg-chapter-range-input"
-                    value={chapterEndInput}
-                    disabled={compactingChapter || chronicle.length === 0}
-                    onInput={(e) => {
-                      setChapterEndInput((e.target as HTMLInputElement).value);
-                      setRangeTouched(true);
-                    }}
-                  />
-                </label>
-                {chronicle.length > 0 && (
-                  <span class="mg-hint mg-mono">
-                    建议：f{suggestedChapterRange.start} ~ f{suggestedChapterRange.end}
-                  </span>
-                )}
-              </div>
-
+            {(batchRunning || activeJobs.length > 0) && (
               <button
-                type="submit"
-                class="mg-btn mg-btn--sm mg-btn--accent"
-                disabled={compactingChapter || chronicle.length === 0}
+                type="button"
+                class="mg-btn mg-btn--sm mg-btn--danger"
+                onClick={() => controller.cancelActiveJobs()}
               >
-                {compactingChapter ? (
-                  <Loader2 size={13} class="mg-spin" />
-                ) : (
-                  <Sparkles size={13} />
-                )}
-                {compactingChapter ? '生成中…' : '生成章节弧'}
+                <Square size={12} />
+                取消{activeJobs.length > 0 ? ` (${activeJobs.length})` : ''}
               </button>
-            </form>
-
-            {chapterFeedback && (
-              <div
-                class={`mg-alert ${
-                  chapterFeedback.level === 'error'
-                    ? 'mg-alert--danger'
-                    : chapterFeedback.level === 'success'
-                      ? 'mg-alert--success'
-                      : 'mg-alert--info'
-                }`}
-                style={{ padding: '8px 11px', fontSize: '12px' }}
-              >
-                <span>{chapterFeedback.text}</span>
-              </div>
             )}
 
-            {/* Chapter List */}
-            {sortedChapters.length === 0 ? (
-              <div class="mg-hint" style={{ padding: '4px 2px' }}>
-                暂未生成章节弧；生成后作为远期宏观索引参与召回，不会删除原始楼层或事件。
-              </div>
-            ) : (
-              <div class="mg-chapter-list">
-                {sortedChapters.map((ch) => {
-                  const isDeleting = deletingChapterId === ch.id;
-                  const isRegenerating = regeneratingChapterId === ch.id;
-                  return (
-                    <div
-                      key={ch.id}
-                      class={`mg-chapter-card ${
-                        ch.status === 'stale' ? 'mg-chapter-card--stale' : ''
-                      }`}
-                    >
-                      <div class="mg-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
-                        <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
-                          <strong class="mg-serif" style={{ fontSize: '14px' }}>
-                            {ch.title}
-                          </strong>
-                          <span class="mg-badge mg-badge--loop mg-mono">
-                            f{ch.floorStart} ~ f{ch.floorEnd}
-                          </span>
-                          {ch.storyTimeSpan && (
-                            <span class="mg-badge">
-                              <Clock size={11} />
-                              {ch.storyTimeSpan}
-                            </span>
-                          )}
-                          {ch.status === 'ok' ? (
-                            <span class="mg-badge mg-badge--success">
-                              <CheckCircle2 size={11} />
-                              已同步
-                            </span>
-                          ) : (
-                            <span class="mg-badge mg-badge--warning">
-                              <AlertTriangle size={11} />
-                              已过期
-                            </span>
-                          )}
-                        </div>
+            <button
+              type="button"
+              class="mg-btn mg-btn--sm"
+              onClick={() => setActiveDrawer('chapters')}
+            >
+              {compactingChapter ? <Loader2 size={13} class="mg-spin" /> : <BookOpen size={13} />}
+              章节弧汇总
+              <span class="mg-badge mg-mono" style={{ padding: '0 6px', fontSize: '10.5px' }}>
+                {sortedChapters.length}
+              </span>
+              {staleChapterCount > 0 && <span class="mg-subtab-dot mg-subtab-dot--warn" />}
+            </button>
 
-                        <div class="mg-row" style={{ gap: '6px' }}>
-                          <button
-                            type="button"
-                            class="mg-btn mg-btn--xs"
-                            disabled={compactingChapter || isDeleting}
-                            onClick={() => handleRegenerateChapter(ch)}
-                          >
-                            <RefreshCw
-                              size={12}
-                              class={isRegenerating ? 'mg-spin' : ''}
-                            />
-                            重生成
-                          </button>
-                          <button
-                            type="button"
-                            class="mg-btn mg-btn--xs mg-btn--danger"
-                            disabled={compactingChapter || isDeleting}
-                            onClick={() => handleDeleteChapter(ch)}
-                          >
-                            {isDeleting ? (
-                              <Loader2 size={12} class="mg-spin" />
-                            ) : (
-                              <Trash2 size={12} />
-                            )}
-                            删除
-                          </button>
-                        </div>
-                      </div>
-
-                      <p class="mg-chapter-summary">{ch.summary}</p>
-
-                      {ch.netStateChanges.length > 0 && (
-                        <div>
-                          <div class="mg-hint" style={{ marginBottom: '4px' }}>
-                            净状态变化
-                          </div>
-                          <ul class="mg-chapter-changes">
-                            {ch.netStateChanges.map((change, idx) => (
-                              <li key={`${ch.id}-change-${idx}`}>{change}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <button
+              type="button"
+              class="mg-btn mg-btn--sm"
+              disabled={syncingRegex}
+              onClick={handleSyncRegex}
+            >
+              <Scissors size={13} />
+              {syncingRegex ? '同步中…' : '同步正则'}
+            </button>
           </div>
-        )}
+        </div>
       </div>
 
       {/* Chronicle List */}
@@ -1183,9 +1068,6 @@ export function ChronicleView({
               const userAutoMerged = isUserAutoMerged(item);
               const floor0Excluded = isFloor0Excluded(item);
               const isHighlighted = highlightedFloorId === item.floorId;
-              const canEditTimeMark = item.status === 'ok';
-              const isEditingTimeMark = canEditTimeMark && matchesEditingTarget(item);
-              const hasJumpInput = timeJumpInput.trim() !== '';
               return (
                 <div
                   key={`${item.floorId}-${item.swipeId}`}
@@ -1232,145 +1114,18 @@ export function ChronicleView({
                         错误详情：{item.errorMessage}
                       </div>
                     )}
-
-                    {isEditingTimeMark && (
-                      <form
-                        class="mg-time-mark-editor"
-                        onSubmit={(e) => handleSaveTimeMark(item, e)}
-                      >
-                        <div class="mg-time-mark-grid">
-                          <label class="mg-time-mark-field">
-                            <span class="mg-time-mark-label">跨日（+天）</span>
-                            <input
-                              type="number"
-                              min={1}
-                              step={1}
-                              inputMode="numeric"
-                              class="mg-input mg-mono mg-time-mark-input"
-                              placeholder={hasJumpInput ? '已忽略' : '同日留空'}
-                              title={
-                                hasJumpInput
-                                  ? '已填写大跨度，天数将被自动忽略'
-                                  : '相对上一时钟推进的正整数天数，留空表示同日'
-                              }
-                              value={timeDaysInput}
-                              disabled={timeMarkSaving || hasJumpInput}
-                              onInput={(e) => {
-                                setTimeDaysInput((e.target as HTMLInputElement).value);
-                                if (timeMarkError) setTimeMarkError(null);
-                              }}
-                            />
-                          </label>
-                          <label class="mg-time-mark-field">
-                            <span class="mg-time-mark-label">时段</span>
-                            <select
-                              class="mg-select mg-time-mark-input"
-                              value={timeSlotInput}
-                              disabled={timeMarkSaving}
-                              onChange={(e) => {
-                                setTimeSlotInput(
-                                  (e.target as HTMLSelectElement).value as TimeSlot | '',
-                                );
-                                if (timeMarkError) setTimeMarkError(null);
-                              }}
-                            >
-                              <option value="">未指定</option>
-                              {TIME_SLOTS.map((slot) => (
-                                <option key={slot} value={slot}>
-                                  {slot}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label class="mg-time-mark-field mg-time-mark-field--wide">
-                            <span class="mg-time-mark-label">大跨度（填此项忽略天数）</span>
-                            <input
-                              type="text"
-                              class="mg-input mg-time-mark-input"
-                              placeholder="如：数月后"
-                              value={timeJumpInput}
-                              disabled={timeMarkSaving}
-                              onInput={(e) => {
-                                setTimeJumpInput((e.target as HTMLInputElement).value);
-                                if (timeMarkError) setTimeMarkError(null);
-                              }}
-                            />
-                          </label>
-                          <label class="mg-time-mark-field mg-time-mark-field--wide">
-                            <span class="mg-time-mark-label">历法注脚（可选）</span>
-                            <input
-                              type="text"
-                              class="mg-input mg-time-mark-input"
-                              placeholder="如：崇祯七年七月初一"
-                              value={timeAnchorInput}
-                              disabled={timeMarkSaving}
-                              onInput={(e) => {
-                                setTimeAnchorInput((e.target as HTMLInputElement).value);
-                                if (timeMarkError) setTimeMarkError(null);
-                              }}
-                            />
-                          </label>
-                        </div>
-
-                        {timeMarkError && (
-                          <div class="mg-time-mark-error">{timeMarkError}</div>
-                        )}
-
-                        <div class="mg-time-mark-actions">
-                          <button
-                            type="submit"
-                            class="mg-btn mg-btn--xs mg-btn--primary"
-                            disabled={timeMarkSaving}
-                          >
-                            {timeMarkSaving ? '保存中…' : '保存'}
-                          </button>
-                          <button
-                            type="button"
-                            class="mg-btn mg-btn--xs"
-                            disabled={timeMarkSaving}
-                            onClick={() => handleClearTimeMark(item)}
-                          >
-                            清空标桩
-                          </button>
-                          {item.timeMarkOverridden && (
-                            <button
-                              type="button"
-                              class="mg-btn mg-btn--xs"
-                              disabled={timeMarkSaving}
-                              onClick={() => handleResetTimeMark(item)}
-                            >
-                              恢复默认
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            class="mg-btn mg-btn--xs mg-btn--ghost"
-                            disabled={timeMarkSaving}
-                            onClick={() => {
-                              resetTimeMarkEditor();
-                            }}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      </form>
-                    )}
                   </div>
 
                   <div class="mg-floor-actions">
-                    {canEditTimeMark && (
-                      <button
-                        type="button"
-                        class={`mg-btn mg-btn--sm${isEditingTimeMark ? ' mg-btn--xray' : ''}`}
-                        disabled={isBusy}
-                        aria-expanded={isEditingTimeMark}
-                        title={item.timeMark ? '微调本楼时间标桩' : '设置本楼时间跳转标桩'}
-                        onClick={() => toggleTimeMarkEditor(item)}
-                      >
-                        <Clock size={13} />
-                        标桩
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      class="mg-btn mg-btn--sm"
+                      title="查看完整正文、清洗预览与时间标桩"
+                      onClick={() => openFloorDetailDrawer(item)}
+                    >
+                      <FileText size={13} />
+                      详情 / 标桩
+                    </button>
                     <button
                       type="button"
                       class={userAutoMerged ? 'mg-btn mg-btn--sm mg-btn--ghost' : 'mg-btn mg-btn--sm'}
@@ -1407,7 +1162,6 @@ export function ChronicleView({
             })}
           </div>
 
-          {/* Bottom Pagination Bar */}
           {totalPages > 1 && (
             <div class="mg-pagination-bar">
               <div class="mg-pagination-nav">
@@ -1438,6 +1192,546 @@ export function ChronicleView({
           )}
         </>
       )}
+
+      {/* Drawer 1: Batch Range Extraction */}
+      <FocusDrawer
+        open={activeDrawer === 'batch'}
+        title="区间批量补抽"
+        subtitle="留空补抽全部未同步楼层；填起止楼层可分批处理并支持断点续抽。"
+        headerBadge={
+          <span class="mg-badge mg-mono">待补抽 {metrics.pendingNeedsWork} 楼</span>
+        }
+        width="sm"
+        onClose={() => setActiveDrawer(null)}
+        footer={
+          <div class="mg-row-between" style={{ width: '100%', gap: '8px' }}>
+            {batchRunning || activeJobs.length > 0 ? (
+              <button
+                type="button"
+                class="mg-btn mg-btn--danger"
+                onClick={() => controller.cancelActiveJobs()}
+              >
+                <Square size={13} />
+                暂停 / 取消{activeJobs.length > 0 ? ` (${activeJobs.length})` : ''}
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="mg-btn mg-btn--ghost"
+                onClick={() => {
+                  setBatchFloorStart('');
+                  setBatchFloorEnd('');
+                  setBatchFeedback(null);
+                }}
+              >
+                清空区间
+              </button>
+            )}
+            <button
+              type="button"
+              class="mg-btn mg-btn--accent"
+              disabled={
+                batchRunning ||
+                chronicle.length === 0 ||
+                (metrics.pendingNeedsWork === 0 && !hasBatchRangeInput)
+              }
+              onClick={handleBatchExtract}
+            >
+              {batchRunning ? <Loader2 size={14} class="mg-spin" /> : <Play size={14} />}
+              {batchRunning
+                ? '补抽运行中…'
+                : hasBatchRangeInput
+                  ? '按区间补抽'
+                  : `批量补抽 (${metrics.pendingNeedsWork})`}
+            </button>
+          </div>
+        }
+      >
+        <div class="mg-col" style={{ gap: '14px' }}>
+          <div class="mg-form-grid">
+            <div class="mg-field">
+              <label class="mg-label">起始楼层（f）</label>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                inputMode="numeric"
+                placeholder="留空不限"
+                aria-label="补抽起始楼层"
+                class="mg-input mg-mono"
+                value={batchFloorStart}
+                disabled={batchRunning}
+                onInput={(e) => setBatchFloorStart((e.target as HTMLInputElement).value)}
+              />
+            </div>
+
+            <div class="mg-field">
+              <label class="mg-label">结束楼层（f）</label>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                inputMode="numeric"
+                placeholder="留空到末楼"
+                aria-label="补抽结束楼层"
+                class="mg-input mg-mono"
+                value={batchFloorEnd}
+                disabled={batchRunning}
+                onInput={(e) => setBatchFloorEnd((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          </div>
+
+          <p class="mg-hint" style={{ margin: 0 }}>
+            中止后保持同一区间再次点击，会自动跳过已完成入图的楼层继续断点续抽。
+          </p>
+
+          {batchFeedback && (
+            <div
+              class={`mg-alert ${
+                batchFeedback.level === 'error'
+                  ? 'mg-alert--danger'
+                  : batchFeedback.level === 'warning'
+                    ? 'mg-alert--warning'
+                    : batchFeedback.level === 'success'
+                      ? 'mg-alert--success'
+                      : 'mg-alert--info'
+              }`}
+            >
+              <span>{batchFeedback.text}</span>
+            </div>
+          )}
+        </div>
+      </FocusDrawer>
+
+      {/* Drawer 2: Chapter Arc Summary Archive */}
+      <FocusDrawer
+        open={activeDrawer === 'chapters'}
+        title="章节弧汇总"
+        subtitle="生成远期宏观章节索引参与召回，绝不删除原始楼层或事件。"
+        headerBadge={
+          <span class="mg-badge mg-mono">{sortedChapters.length} 章</span>
+        }
+        width="lg"
+        onClose={() => setActiveDrawer(null)}
+      >
+        <div class="mg-col" style={{ gap: '14px' }}>
+          <form class="mg-chapter-generator" onSubmit={handleGenerateChapter}>
+            <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+              <span class="mg-hint">楼层区间</span>
+              <label class="mg-row" style={{ gap: '4px' }}>
+                <span class="mg-mono mg-hint">f</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  inputMode="numeric"
+                  aria-label="起始楼层"
+                  class="mg-input mg-mono mg-chapter-range-input"
+                  value={chapterStartInput}
+                  disabled={compactingChapter || chronicle.length === 0}
+                  onInput={(e) => {
+                    setChapterStartInput((e.target as HTMLInputElement).value);
+                    setRangeTouched(true);
+                  }}
+                />
+              </label>
+              <span class="mg-mono mg-hint">~</span>
+              <label class="mg-row" style={{ gap: '4px' }}>
+                <span class="mg-mono mg-hint">f</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  inputMode="numeric"
+                  aria-label="结束楼层"
+                  class="mg-input mg-mono mg-chapter-range-input"
+                  value={chapterEndInput}
+                  disabled={compactingChapter || chronicle.length === 0}
+                  onInput={(e) => {
+                    setChapterEndInput((e.target as HTMLInputElement).value);
+                    setRangeTouched(true);
+                  }}
+                />
+              </label>
+              {chronicle.length > 0 && (
+                <span class="mg-hint mg-mono">
+                  建议：f{suggestedChapterRange.start} ~ f{suggestedChapterRange.end}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              class="mg-btn mg-btn--sm mg-btn--accent"
+              disabled={compactingChapter || chronicle.length === 0}
+            >
+              {compactingChapter ? (
+                <Loader2 size={13} class="mg-spin" />
+              ) : (
+                <Sparkles size={13} />
+              )}
+              {compactingChapter ? '生成中…' : '生成章节弧'}
+            </button>
+          </form>
+
+          {chapterFeedback && (
+            <div
+              class={`mg-alert ${
+                chapterFeedback.level === 'error'
+                  ? 'mg-alert--danger'
+                  : chapterFeedback.level === 'success'
+                    ? 'mg-alert--success'
+                    : 'mg-alert--info'
+              }`}
+              style={{ padding: '8px 11px', fontSize: '12px' }}
+            >
+              <span>{chapterFeedback.text}</span>
+            </div>
+          )}
+
+          {sortedChapters.length === 0 ? (
+            <div class="mg-card" style={{ padding: '24px 18px', textAlign: 'center' }}>
+              <div class="mg-hint">
+                暂未生成章节弧；可在上方指定楼层区间生成，或在「记忆规则 → 压缩与治理」开启自动生成。
+              </div>
+            </div>
+          ) : (
+            <div class="mg-chapter-list">
+              {sortedChapters.map((ch) => {
+                const isDeleting = deletingChapterId === ch.id;
+                const isRegenerating = regeneratingChapterId === ch.id;
+                return (
+                  <div
+                    key={ch.id}
+                    class={`mg-chapter-card ${
+                      ch.status === 'stale' ? 'mg-chapter-card--stale' : ''
+                    }`}
+                  >
+                    <div class="mg-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                      <div class="mg-row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                        <strong class="mg-serif" style={{ fontSize: '14px' }}>
+                          {ch.title}
+                        </strong>
+                        <span class="mg-badge mg-badge--loop mg-mono">
+                          f{ch.floorStart} ~ f{ch.floorEnd}
+                        </span>
+                        {ch.storyTimeSpan && (
+                          <span class="mg-badge">
+                            <Clock size={11} />
+                            {ch.storyTimeSpan}
+                          </span>
+                        )}
+                        {ch.status === 'ok' ? (
+                          <span class="mg-badge mg-badge--success">
+                            <CheckCircle2 size={11} />
+                            已同步
+                          </span>
+                        ) : (
+                          <span class="mg-badge mg-badge--warning">
+                            <AlertTriangle size={11} />
+                            已过期
+                          </span>
+                        )}
+                      </div>
+
+                      <div class="mg-row" style={{ gap: '6px' }}>
+                        <button
+                          type="button"
+                          class="mg-btn mg-btn--xs"
+                          disabled={compactingChapter || isDeleting}
+                          onClick={() => handleRegenerateChapter(ch)}
+                        >
+                          <RefreshCw size={12} class={isRegenerating ? 'mg-spin' : ''} />
+                          重生成
+                        </button>
+                        <button
+                          type="button"
+                          class="mg-btn mg-btn--xs mg-btn--danger"
+                          disabled={compactingChapter || isDeleting}
+                          onClick={() => handleDeleteChapter(ch)}
+                        >
+                          {isDeleting ? (
+                            <Loader2 size={12} class="mg-spin" />
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
+                          删除
+                        </button>
+                      </div>
+                    </div>
+
+                    <p class="mg-chapter-summary">{ch.summary}</p>
+
+                    {ch.netStateChanges.length > 0 && (
+                      <div>
+                        <div class="mg-hint" style={{ marginBottom: '4px' }}>
+                          净状态变化
+                        </div>
+                        <ul class="mg-chapter-changes">
+                          {ch.netStateChanges.map((change, idx) => (
+                            <li key={`${ch.id}-change-${idx}`}>{change}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </FocusDrawer>
+
+      {/* Drawer 3: Single Floor Detail, Clean Preview & Time Mark Editor */}
+      <FocusDrawer
+        open={activeDrawer === 'floor' && activeDetailItem !== null}
+        title={
+          activeDetailItem
+            ? `#${activeDetailItem.floorId} · ${activeDetailItem.speaker}`
+            : '楼层详情'
+        }
+        subtitle={
+          activeDetailItem
+            ? `Swipe #${activeDetailItem.swipeId} · ${
+                activeDetailItem.role === 'user' ? '用户消息' : '角色/AI 回复'
+              }`
+            : undefined
+        }
+        headerBadge={activeDetailItem ? renderStatusBadge(activeDetailItem) : undefined}
+        width="md"
+        onClose={resetFloorDetailDrawer}
+        footer={
+          activeDetailItem ? (
+            <div class="mg-row-between" style={{ width: '100%', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                class="mg-btn mg-btn--sm"
+                onClick={() => controller.jumpToFloor(activeDetailItem.floorId)}
+              >
+                <ExternalLink size={13} />
+                跳转宿主楼层
+              </button>
+              <button
+                type="button"
+                class="mg-btn mg-btn--sm mg-btn--accent"
+                disabled={
+                  activeJobByFloor.has(activeDetailItem.floorId) ||
+                  activeDetailItem.status === 'pending' ||
+                  isFloor0Excluded(activeDetailItem)
+                }
+                onClick={() =>
+                  activeDetailItem.status === 'ok'
+                    ? controller.reextractFloor(activeDetailItem.floorId)
+                    : controller.extractFloor(activeDetailItem.floorId)
+                }
+              >
+                <RefreshCw
+                  size={13}
+                  class={
+                    activeJobByFloor.has(activeDetailItem.floorId) ||
+                    activeDetailItem.status === 'pending'
+                      ? 'mg-spin'
+                      : ''
+                  }
+                />
+                {activeDetailItem.status === 'ok' ? '重新抽取此楼' : '立即抽取此楼'}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {activeDetailItem && (
+          <div class="mg-col" style={{ gap: '16px' }}>
+            {/* Floor Metadata Badges */}
+            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+              {renderZoneBadge(activeDetailItem.zone)}
+              {renderClockBadge(activeDetailItem)}
+              {activeDetailItem.hasMvuData && (
+                <span class="mg-badge mg-mono">MVU 快照</span>
+              )}
+              {(activeDetailItem.entityCount > 0 ||
+                activeDetailItem.eventCount > 0 ||
+                activeDetailItem.edgeCount > 0) && (
+                <span class="mg-badge mg-mono">
+                  实体 {activeDetailItem.entityCount} · 事件 {activeDetailItem.eventCount} · 边{' '}
+                  {activeDetailItem.edgeCount}
+                </span>
+              )}
+            </div>
+
+            {activeDetailItem.errorMessage && (
+              <div class="mg-alert mg-alert--danger">
+                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span>{activeDetailItem.errorMessage}</span>
+              </div>
+            )}
+
+            {/* Time Mark Section */}
+            <div class="mg-col" style={{ gap: '8px' }}>
+              <div class="mg-row-between">
+                <span class="mg-label">
+                  <Clock size={13} />
+                  故事时间标桩
+                </span>
+                {activeDetailItem.storyClock && (
+                  <span class="mg-badge mg-mono">{activeDetailItem.storyClock}</span>
+                )}
+              </div>
+
+              {activeDetailItem.status === 'ok' ? (
+                <form
+                  class="mg-time-mark-editor"
+                  style={{ marginTop: 0 }}
+                  onSubmit={(e) => handleSaveTimeMark(activeDetailItem, e)}
+                >
+                  <div class="mg-time-mark-grid">
+                    <label class="mg-time-mark-field">
+                      <span class="mg-time-mark-label">跨日（+天）</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        inputMode="numeric"
+                        class="mg-input mg-mono mg-time-mark-input"
+                        placeholder={hasJumpInput ? '已忽略' : '同日留空'}
+                        value={timeDaysInput}
+                        disabled={timeMarkSaving || hasJumpInput}
+                        onInput={(e) => {
+                          setTimeDaysInput((e.target as HTMLInputElement).value);
+                          if (timeMarkError) setTimeMarkError(null);
+                        }}
+                      />
+                    </label>
+                    <label class="mg-time-mark-field">
+                      <span class="mg-time-mark-label">时段</span>
+                      <select
+                        class="mg-select mg-time-mark-input"
+                        value={timeSlotInput}
+                        disabled={timeMarkSaving}
+                        onChange={(e) => {
+                          setTimeSlotInput(
+                            (e.target as HTMLSelectElement).value as TimeSlot | '',
+                          );
+                          if (timeMarkError) setTimeMarkError(null);
+                        }}
+                      >
+                        <option value="">未指定</option>
+                        {TIME_SLOTS.map((slot) => (
+                          <option key={slot} value={slot}>
+                            {slot}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label class="mg-time-mark-field mg-time-mark-field--wide">
+                      <span class="mg-time-mark-label">大跨度（填此项忽略天数）</span>
+                      <input
+                        type="text"
+                        class="mg-input mg-time-mark-input"
+                        placeholder="如：数月后"
+                        value={timeJumpInput}
+                        disabled={timeMarkSaving}
+                        onInput={(e) => {
+                          setTimeJumpInput((e.target as HTMLInputElement).value);
+                          if (timeMarkError) setTimeMarkError(null);
+                        }}
+                      />
+                    </label>
+                    <label class="mg-time-mark-field mg-time-mark-field--wide">
+                      <span class="mg-time-mark-label">历法注脚（可选）</span>
+                      <input
+                        type="text"
+                        class="mg-input mg-time-mark-input"
+                        placeholder="如：崇祯七年七月初一"
+                        value={timeAnchorInput}
+                        disabled={timeMarkSaving}
+                        onInput={(e) => {
+                          setTimeAnchorInput((e.target as HTMLInputElement).value);
+                          if (timeMarkError) setTimeMarkError(null);
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  {timeMarkError && <div class="mg-time-mark-error">{timeMarkError}</div>}
+
+                  <div class="mg-time-mark-actions">
+                    <button
+                      type="submit"
+                      class="mg-btn mg-btn--xs mg-btn--primary"
+                      disabled={timeMarkSaving}
+                    >
+                      {timeMarkSaving ? '保存中…' : '保存标桩'}
+                    </button>
+                    <button
+                      type="button"
+                      class="mg-btn mg-btn--xs"
+                      disabled={timeMarkSaving}
+                      onClick={() => handleClearTimeMark(activeDetailItem)}
+                    >
+                      清空标桩
+                    </button>
+                    {activeDetailItem.timeMarkOverridden && (
+                      <button
+                        type="button"
+                        class="mg-btn mg-btn--xs"
+                        disabled={timeMarkSaving}
+                        onClick={() => handleResetTimeMark(activeDetailItem)}
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                  </div>
+                </form>
+              ) : (
+                <div class="mg-hint">
+                  该楼层尚未入图，完成抽取后可在此微调或覆盖故事时间标桩。
+                </div>
+              )}
+            </div>
+
+            <hr class="mg-divider" />
+
+            {/* Full Prose & Cleaning Preview */}
+            <div class="mg-col" style={{ gap: '8px' }}>
+              <div class="mg-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                <div class="mg-row" role="tablist" aria-label="正文视图切换" style={{ gap: '6px' }}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTextTab === 'cleaned'}
+                    class={`mg-chip ${detailTextTab === 'cleaned' ? 'mg-chip--active' : ''}`}
+                    onClick={() => setDetailTextTab('cleaned')}
+                  >
+                    清洗后正文 ({detailCleanPreview?.cleanedProse.length ?? 0}字)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTextTab === 'raw'}
+                    class={`mg-chip ${detailTextTab === 'raw' ? 'mg-chip--active' : ''}`}
+                    onClick={() => setDetailTextTab('raw')}
+                  >
+                    楼层原文 ({activeDetailItem.rawText.length}字)
+                  </button>
+                </div>
+                {detailCleanPreview && detailCleanPreview.removedSegments.length > 0 && (
+                  <span class="mg-hint mg-mono">
+                    已剥离 {detailCleanPreview.removedSegments.length} 处标签块
+                  </span>
+                )}
+              </div>
+
+              <div class="mg-drawer-prose-box mg-serif">
+                {detailTextTab === 'cleaned'
+                  ? detailCleanPreview?.cleanedProse || '（清洗后正文为空）'
+                  : activeDetailItem.rawText || '（原始文本为空）'}
+              </div>
+            </div>
+          </div>
+        )}
+      </FocusDrawer>
     </div>
   );
 }

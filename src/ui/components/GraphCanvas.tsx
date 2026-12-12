@@ -4401,14 +4401,15 @@ export function GraphCanvas({
     !isEmptyGraph && (viewMeta.totalGraphNodes > AUTO_FOCUS_THRESHOLD || viewMode !== 'auto');
   const showAllModePerfWarning =
     viewMeta.activeMode === 'all' && visibleNodes.length > ALL_VIEW_WARN_THRESHOLD;
-  const hasActiveFilters =
-    searchQuery.trim().length > 0 ||
-    !showEntities ||
-    !showEvents ||
-    !showInvalidEdges ||
-    edgeFilter !== 'all' ||
-    entityKindFilter !== 'all' ||
-    viewMode !== 'auto';
+  const activeFilterCount =
+    (searchQuery.trim().length > 0 ? 1 : 0) +
+    (!showEntities ? 1 : 0) +
+    (!showEvents ? 1 : 0) +
+    (!showInvalidEdges ? 1 : 0) +
+    (edgeFilter !== 'all' ? 1 : 0) +
+    (entityKindFilter !== 'all' ? 1 : 0) +
+    (viewMode !== 'auto' ? 1 : 0);
+  const hasActiveFilters = activeFilterCount > 0;
 
   const resetAllFilters = () => {
     setShowEntities(true);
@@ -4466,35 +4467,198 @@ export function GraphCanvas({
         }}
       />
 
-      {/* Top-Left Compact Archival Legend & Node Counts (Desktop) + Mobile Search/Filter Capsule */}
+      {/* Top-Left Compact Archival Legend & Collapsible Filter Popover (Desktop) + Mobile Capsule */}
       <div class="mg-atlas-top-left">
-        <div class="mg-atlas-legend">
-          <span class="mg-legend-item">
-            <span class="mg-legend-dot" style={{ background: 'var(--mg-entity)' }} />
-            实体 <strong class="mg-mono">{stats.entities}</strong>
-          </span>
-          <span class="mg-legend-item">
-            <span class="mg-legend-diamond" style={{ background: 'var(--mg-event)' }} />
-            事件 <strong class="mg-mono">{stats.events}</strong>
-          </span>
-          <span class="mg-legend-item">
-            <span class="mg-legend-dot" style={{ background: 'var(--mg-tom)' }} />
-            认知关系
-          </span>
-          <span class="mg-legend-item">
-            <span class="mg-legend-dot" style={{ background: 'var(--mg-loop)' }} />
-            未决伏笔
-          </span>
-          {covenantOverlay && (
-            <span
-              class="mg-legend-item"
-              title="实线=原缔结者 · 长虚线=后续习得 · 点线=疑虑/误解（随时间轴动态演进）"
-            >
-              <span class="mg-legend-covenant-line" />
-              默契认知层 <strong class="mg-mono">{covenantLayerData.arcs.length}</strong>
+        <div class="mg-atlas-desktop-top-row">
+          <div class="mg-atlas-legend">
+            <span class="mg-legend-item">
+              <span class="mg-legend-dot" style={{ background: 'var(--mg-entity)' }} />
+              实体 <strong class="mg-mono">{stats.entities}</strong>
             </span>
-          )}
+            <span class="mg-legend-item">
+              <span class="mg-legend-diamond" style={{ background: 'var(--mg-event)' }} />
+              事件 <strong class="mg-mono">{stats.events}</strong>
+            </span>
+            <span class="mg-legend-item">
+              <span class="mg-legend-dot" style={{ background: 'var(--mg-tom)' }} />
+              认知关系
+            </span>
+            <span class="mg-legend-item">
+              <span class="mg-legend-dot" style={{ background: 'var(--mg-loop)' }} />
+              未决伏笔
+            </span>
+            {covenantOverlay && (
+              <span
+                class="mg-legend-item"
+                title="实线=原缔结者 · 长虚线=后续习得 · 点线=疑虑/误解（随时间轴动态演进）"
+              >
+                <span class="mg-legend-covenant-line" />
+                默契认知层 <strong class="mg-mono">{covenantLayerData.arcs.length}</strong>
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            class={`mg-atlas-filter-trigger ${showFilters || hasActiveFilters ? 'mg-atlas-filter-trigger--active' : ''}`}
+            aria-expanded={showFilters}
+            title="展开或收起星图搜索与筛选面板"
+            onClick={() => setShowFilters((v) => !v)}
+          >
+            <Filter size={13} />
+            <span>筛选</span>
+            {activeFilterCount > 0 && (
+              <span class="mg-atlas-filter-count mg-mono">{activeFilterCount}</span>
+            )}
+            {viewMeta.isAutoFocused && activeFilterCount === 0 && (
+              <span class="mg-atlas-filter-focus-tag mg-mono">
+                {visibleNodes.length}/{viewMeta.totalGraphNodes}
+              </span>
+            )}
+          </button>
         </div>
+
+        {/* Desktop Expandable Compact Filter Popover */}
+        {showFilters && (
+          <div class="mg-atlas-desktop-popover" role="region" aria-label="星图筛选与视图模式">
+            <div class="mg-row-between">
+              <div class="mg-row" style={{ gap: '6px' }}>
+                <span class="mg-label">图谱筛选</span>
+                {showViewModeBar && (
+                  <span class="mg-badge mg-mono">
+                    {visibleNodes.length}/{viewMeta.totalGraphNodes}
+                  </span>
+                )}
+              </div>
+              <div class="mg-row" style={{ gap: '4px' }}>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    class="mg-btn mg-btn--xs mg-btn--ghost"
+                    onClick={resetAllFilters}
+                  >
+                    重置筛选
+                  </button>
+                )}
+                <button
+                  type="button"
+                  class="mg-icon-btn mg-atlas-popover-close"
+                  aria-label="收起筛选弹层"
+                  onClick={() => setShowFilters(false)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+
+            <div class="mg-search-box">
+              <Search size={13} class="mg-search-icon" />
+              <input
+                type="text"
+                class="mg-input mg-search-input"
+                placeholder="检索人物、事件、原话…"
+                value={searchQuery}
+                onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
+              />
+            </div>
+
+            <div class="mg-carto-row">
+              {VIEW_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  class={`mg-chip ${viewMeta.requestedMode === opt.id ? 'mg-chip--active' : ''}`}
+                  title={opt.title}
+                  onClick={() => handleChangeViewMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {viewMeta.egoFallback && (
+              <span class="mg-atlas-view-warn">未选中节点，已自动回退聚焦视图</span>
+            )}
+            {showAllModePerfWarning && (
+              <span class="mg-atlas-view-warn">
+                节点较多（{visibleNodes.length}），建议切回聚焦或实体骨架
+              </span>
+            )}
+
+            <div class="mg-carto-row">
+              <button
+                type="button"
+                class={`mg-chip ${showEntities ? 'mg-chip--active' : ''}`}
+                onClick={() => setShowEntities((v) => !v)}
+              >
+                实体节点
+              </button>
+              <button
+                type="button"
+                class={`mg-chip ${showEvents ? 'mg-chip--event-active' : ''}`}
+                onClick={() => setShowEvents((v) => !v)}
+              >
+                事件节点
+              </button>
+              <button
+                type="button"
+                class={`mg-chip ${showInvalidEdges ? 'mg-chip--active' : ''}`}
+                onClick={() => setShowInvalidEdges((v) => !v)}
+                title="显示已失效的历史状态边（虚线）"
+              >
+                {showInvalidEdges ? <Eye size={11} /> : <EyeOff size={11} />}
+                历史失效边 ({stats.invalidEdges})
+              </button>
+            </div>
+
+            <div class="mg-carto-row">
+              {(['all', 'causal', 'tom', 'state'] as const).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  class={`mg-chip ${
+                    edgeFilter === kind
+                      ? kind === 'tom'
+                        ? 'mg-chip--tom-active'
+                        : 'mg-chip--active'
+                      : ''
+                  }`}
+                  onClick={() => setEdgeFilter(kind)}
+                >
+                  {kind === 'all'
+                    ? '全部边'
+                    : kind === 'causal'
+                      ? '因果/伏笔'
+                      : kind === 'tom'
+                        ? '认知关系'
+                        : '状态演化'}
+                </button>
+              ))}
+            </div>
+
+            {showEntities && (
+              <div class="mg-carto-row">
+                <button
+                  type="button"
+                  class={`mg-chip ${entityKindFilter === 'all' ? 'mg-chip--active' : ''}`}
+                  onClick={() => setEntityKindFilter('all')}
+                >
+                  全部实体类
+                </button>
+                {(Object.keys(ENTITY_KIND_LABELS) as EntityKind[]).map((ek) => (
+                  <button
+                    key={ek}
+                    type="button"
+                    class={`mg-chip ${entityKindFilter === ek ? 'mg-chip--active' : ''}`}
+                    onClick={() => setEntityKindFilter(ek)}
+                  >
+                    {ENTITY_KIND_LABELS[ek]}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Mobile Top-Left Compact Search & Filter Pill + Popover (<= 768px) */}
         <div class="mg-atlas-mobile-filter-wrap">
@@ -4505,13 +4669,15 @@ export function GraphCanvas({
               aria-expanded={mobileFilterOpen}
               onClick={() => setMobileFilterOpen((v) => !v)}
             >
-              <Search size={13} />
               <Filter size={13} />
               <span>筛选</span>
-              <span class="mg-mono mg-atlas-mobile-pill-stat">
-                {stats.entities + stats.events}
-              </span>
-              {hasActiveFilters && <span class="mg-atlas-filter-dot" />}
+              {activeFilterCount > 0 ? (
+                <span class="mg-atlas-filter-count mg-mono">{activeFilterCount}</span>
+              ) : (
+                <span class="mg-mono mg-atlas-mobile-pill-stat">
+                  {stats.entities + stats.events}
+                </span>
+              )}
             </button>
 
             {dimensionMode === '3d' && !mobileFilterOpen && (
@@ -4685,39 +4851,6 @@ export function GraphCanvas({
             </div>
           )}
         </div>
-
-        {/* Large-Graph Protection & View Mode Floating Bar */}
-        {showViewModeBar && !mobileFilterOpen && (
-          <div class="mg-atlas-view-bar" role="region" aria-label="星图视图模式">
-            <span class="mg-atlas-view-meta">
-              {viewMeta.isAutoFocused ? '大图聚焦保护' : '视图'}
-              <strong class="mg-mono">
-                {visibleNodes.length}/{viewMeta.totalGraphNodes}
-              </strong>
-            </span>
-            <div class="mg-atlas-view-chips">
-              {VIEW_MODE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  class={`mg-chip ${viewMeta.requestedMode === opt.id ? 'mg-chip--active' : ''}`}
-                  title={opt.title}
-                  onClick={() => handleChangeViewMode(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            {viewMeta.egoFallback && (
-              <span class="mg-atlas-view-warn">未选中节点，已自动回退聚焦视图</span>
-            )}
-            {showAllModePerfWarning && (
-              <span class="mg-atlas-view-warn">
-                节点较多（{visibleNodes.length}），建议切回聚焦或实体骨架
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Top-Right 2D/3D Mode Toggle & Recall X-Ray Overlay Toggle (Desktop) */}
@@ -4904,126 +5037,10 @@ export function GraphCanvas({
         </button>
       </div>
 
-      {/* Bottom-Left Cartographic Control Bar */}
+      {/* Bottom-Left Compact Canvas Fit & Relayout Controls (Desktop) */}
       <div class="mg-carto-bar">
-        {showFilters && (
-          <div class="mg-carto-panel">
-            <div class="mg-row-between">
-              <span class="mg-label">图谱筛选</span>
-              <button
-                type="button"
-                class="mg-btn mg-btn--xs mg-btn--ghost"
-                onClick={resetAllFilters}
-              >
-                重置筛选
-              </button>
-            </div>
-            <div class="mg-carto-row">
-              {VIEW_MODE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  class={`mg-chip ${viewMeta.requestedMode === opt.id ? 'mg-chip--active' : ''}`}
-                  title={opt.title}
-                  onClick={() => handleChangeViewMode(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <div class="mg-carto-row">
-              <button
-                type="button"
-                class={`mg-chip ${showEntities ? 'mg-chip--active' : ''}`}
-                onClick={() => setShowEntities((v) => !v)}
-              >
-                实体节点
-              </button>
-              <button
-                type="button"
-                class={`mg-chip ${showEvents ? 'mg-chip--event-active' : ''}`}
-                onClick={() => setShowEvents((v) => !v)}
-              >
-                事件节点
-              </button>
-              <button
-                type="button"
-                class={`mg-chip ${showInvalidEdges ? 'mg-chip--active' : ''}`}
-                onClick={() => setShowInvalidEdges((v) => !v)}
-                title="显示已失效的历史状态边（虚线）"
-              >
-                {showInvalidEdges ? <Eye size={11} /> : <EyeOff size={11} />}
-                历史失效边 ({stats.invalidEdges})
-              </button>
-            </div>
-            <div class="mg-carto-row">
-              {(['all', 'causal', 'tom', 'state'] as const).map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  class={`mg-chip ${
-                    edgeFilter === kind
-                      ? kind === 'tom'
-                        ? 'mg-chip--tom-active'
-                        : 'mg-chip--active'
-                      : ''
-                  }`}
-                  onClick={() => setEdgeFilter(kind)}
-                >
-                  {kind === 'all'
-                    ? '全部边'
-                    : kind === 'causal'
-                      ? '因果/伏笔'
-                      : kind === 'tom'
-                        ? '认知关系'
-                        : '状态演化'}
-                </button>
-              ))}
-            </div>
-            {showEntities && (
-              <div class="mg-carto-row">
-                <button
-                  type="button"
-                  class={`mg-chip ${entityKindFilter === 'all' ? 'mg-chip--active' : ''}`}
-                  onClick={() => setEntityKindFilter('all')}
-                >
-                  全部实体类
-                </button>
-                {(Object.keys(ENTITY_KIND_LABELS) as EntityKind[]).map((ek) => (
-                  <button
-                    key={ek}
-                    type="button"
-                    class={`mg-chip ${entityKindFilter === ek ? 'mg-chip--active' : ''}`}
-                    onClick={() => setEntityKindFilter(ek)}
-                  >
-                    {ENTITY_KIND_LABELS[ek]}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        <div class="mg-carto-panel" style={{ padding: '7px 10px' }}>
+        <div class="mg-carto-panel mg-carto-panel--compact">
           <div class="mg-row" style={{ gap: '6px' }}>
-            <div class="mg-search-box">
-              <Search size={13} class="mg-search-icon" />
-              <input
-                type="text"
-                class="mg-input mg-search-input"
-                placeholder="检索人物、事件、原话…"
-                value={searchQuery}
-                onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
-              />
-            </div>
-            <button
-              type="button"
-              class={`mg-icon-btn ${showFilters ? 'mg-icon-btn--active' : ''}`}
-              title="节点与边类型筛选"
-              onClick={() => setShowFilters((v) => !v)}
-            >
-              <Filter size={14} />
-            </button>
             <button
               type="button"
               class="mg-icon-btn"
