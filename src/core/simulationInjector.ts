@@ -58,7 +58,7 @@ export function encodeSimulationInjection({ chatId, simulation, settings, active
   }
   for (const { item, kind } of candidates) {
     const summary = item.observableSummary;
-    if (!summary?.trim() || containsSecret?.(summary)) continue;
+    if (!summary?.trim() || containsSecret?.(summary) || containsSecret?.(item.id)) continue;
     const line = `${item.visibility === 'rumor' ? '风声' : kind}：${summary.trim()}`;
     const text = header + [...lines, line].join('\n') + guard;
     if (estimateTokens(text) > settings.injectTokenBudget) continue;

@@ -12,7 +12,8 @@ ChronoWeave 是 SillyTavern 页面内的纯前端第三方扩展，由 `manifest
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/index.ts` | 初始化控制器、挂载三域 UI、注册 `chronoweaveGenerateInterceptor`（及 `memographGenerateInterceptor` 兼容别名）、处理停用与卸载 |
+| `src/index.ts` | 初始化控制器、挂载三域 UI 与 `globalThis.ChronoWeaveAPI`、注册 `chronoweaveGenerateInterceptor`（及 `memographGenerateInterceptor` 兼容别名）、处理停用与卸载 |
+| `src/runtime/openApi.ts` / `src/types/openApi.ts` | 统一记忆开放 API（v1.0.0）只读门面、深度冻结与密钥/向量剥离、受限视角与信息迷雾单一真相源复用、纯本地无副作用召回/舞台/推演/差分适配器与语义领域事件总线 |
 | `src/runtime/controller.ts` | 设置归一化（含 `manual_qr` / `auto_async` / `auto_previous` 三档触发模式）、宿主事件监听（含 `MESSAGE_SWIPE_DELETED`、`GROUP_MEMBER_DRAFTED`）、自动本楼/上楼抽取队列与锁内防覆写/防降级保护、连续性哨兵审计、异步世界脉搏推演调度、锁内人工覆盖写链、三通道统一视角生成拦截、多 Swipe 差分、章节压缩、备份导入导出与日志 |
 | `src/st/hostBridge.ts` | 宿主上下文、账号与玩家名解析、聊天标识、记忆/舞台/推演三通道 Prompt 管理（`memograph` / `chronoweave_stage` / `chronoweave_world`）、Token 计数与连接档案 |
 | `src/st/truncator.ts` | 生成类型感知的截断计划、受管正则维护（`[ChronoWeave] 远楼层隐藏不发送截断`）与请求副本裁剪 |
@@ -74,6 +75,10 @@ ChronoWeave 是 SillyTavern 页面内的纯前端第三方扩展，由 `manifest
 - `MESSAGE_SWIPE_DELETED` 通过 `invalidateSwipesFromIndex` 在单次原子提交中清理已删/重排索引的记忆分片、锁定快照、无哈希推演与默契覆盖/投递记录，防止同正文或索引复用串线；
 - `MESSAGE_DELETED` 在单次原子提交中同步清理记忆、推演与默契记录，严格区分确定性分片损坏与临时网络/I/O 错误（临时故障绝不销毁有效分片）；`refresh()` 对损坏的默契与推演分片执行故障隔离，永不阻塞核心记忆；
 - `GraphExportBundle`（v1）扩展可选 `simulation` 与 `covenants` 段（及 `FloorDelta` 可选默契/告警字段），导入旧版 v0.4.0 备份时自动清空目标对话的旧推演与默契覆盖。
+
+## 统一记忆开放 API（v1.0.0）
+
+`src/runtime/openApi.ts` 通过 `globalThis.ChronoWeaveAPI` 向其他 SillyTavern 扩展提供只读、深度冻结、纯 JSON 友好的统一访问入口（覆盖 `memory`、`cognition`、`temporal`、`world`、`events`、`utils` 六大域），并派发 `chronoweave:api-ready` / `chronoweave:api-disposed` 生命周期事件。所有视角脱敏、历史切面与信息迷雾过滤严格复用核心单一真相源，绝不暴露 `settings`、`apiKey`、`devLogs` 或触发额外 LLM 费用；完整契约与接入示例见 [开放 API 文档](open-api.md)。
 
 ## 验证命令
 

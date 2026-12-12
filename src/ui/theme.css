@@ -1944,6 +1944,7 @@
 #memograph-root .mg-page > * {
   min-width: 0;
   max-width: 100%;
+  flex-shrink: 0;
 }
 
 #memograph-root .mg-metrics-grid {
@@ -2479,11 +2480,20 @@
   color: var(--mg-ink-muted);
 }
 
-#memograph-root .mg-xray-grid .mg-panel-body > * {
-  min-width: 0;
+#memograph-root .mg-page > .mg-panel {
+  flex: 0 0 auto;
+  min-height: auto;
 }
 
-#memograph-root .mg-xray-panel--paths .mg-panel-body > * {
+#memograph-root .mg-page > .mg-panel > .mg-panel-body {
+  overflow-y: visible;
+  overscroll-behavior: auto;
+  -webkit-overflow-scrolling: auto;
+  flex: 0 0 auto;
+}
+
+#memograph-root .mg-panel-body > * {
+  min-width: 0;
   flex-shrink: 0;
 }
 
@@ -2577,8 +2587,13 @@
     flex: 0 0 auto;
   }
 
-  #memograph-root .mg-xray-grid .mg-panel-body {
-    overflow: visible;
+  #memograph-root .mg-panel {
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
+  #memograph-root .mg-panel-body {
+    overflow-y: visible;
     overscroll-behavior: auto;
     -webkit-overflow-scrolling: auto;
     flex: 0 0 auto;
@@ -3805,6 +3820,37 @@
   overflow-y: auto;
 }
 
+@media (max-width: 980px) {
+  #memograph-root .mg-devlogs {
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
+  #memograph-root .mg-devlogs-stream {
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+
+  #memograph-root .mg-devlogs-list {
+    max-height: none;
+    overflow-y: visible;
+    overscroll-behavior: auto;
+    -webkit-overflow-scrolling: auto;
+  }
+
+  #memograph-root .mg-log-thought-body {
+    max-height: none;
+    overflow-y: visible;
+    overscroll-behavior: auto;
+  }
+
+  #memograph-root .mg-log-detail-pre {
+    max-height: none;
+    overflow-y: visible;
+    overscroll-behavior: auto;
+  }
+}
+
 @media (max-width: 720px) {
   #memograph-root .mg-devlogs-retention {
     margin-left: 0;
@@ -4566,7 +4612,7 @@
 
   /* 9. Shared Mobile Scrollable Page & Segmented Tabs */
   #memograph-root .mg-page {
-    padding: 12px 12px 22px;
+    padding: 12px 12px calc(28px + env(safe-area-inset-bottom, 0px));
     gap: 12px;
   }
 
@@ -4834,6 +4880,11 @@
     display: none;
   }
 
+  #memograph-root .mg-panel {
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
   #memograph-root .mg-panel-header {
     padding: 10px 12px;
     flex-wrap: wrap;
@@ -4841,6 +4892,10 @@
 
   #memograph-root .mg-panel-body {
     padding: 12px;
+    overflow-y: visible;
+    overscroll-behavior: auto;
+    -webkit-overflow-scrolling: auto;
+    flex: 0 0 auto;
   }
 
   #memograph-root .mg-xray-query-toggle {
@@ -6579,7 +6634,7 @@
   }
 
   #memograph-root .mg-page--narrow {
-    padding: 12px 12px 24px;
+    padding: 12px 12px calc(28px + env(safe-area-inset-bottom, 0px));
     gap: 12px;
   }
 
@@ -7325,7 +7380,7 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 320px;
 }
 
 #memograph-root .mg-subview-back {
@@ -7360,8 +7415,9 @@
 #memograph-root .mg-subview-title-group {
   display: flex;
   flex-direction: column;
+  flex: 1 1 180px;
   min-width: 0;
-  gap: 1px;
+  gap: 3px;
 }
 
 #memograph-root .mg-subview-title-row {
@@ -7396,6 +7452,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
   flex-shrink: 0;
 }
 
@@ -7989,8 +8046,42 @@
     padding: 10px 12px;
   }
 
+  #memograph-root .mg-subview-header-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  #memograph-root .mg-subview-nav-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    width: 100%;
+    flex: 0 0 auto;
+  }
+
+  #memograph-root .mg-subview-sep {
+    display: none;
+  }
+
+  #memograph-root .mg-subview-title-group {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+
+  #memograph-root .mg-subview-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  #memograph-root .mg-subview-actions .mg-row {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
   #memograph-root .mg-subview-body {
-    padding: 12px 12px 24px;
+    padding: 12px 12px calc(28px + env(safe-area-inset-bottom, 0px));
   }
 
   #memograph-root .mg-subview-title {
