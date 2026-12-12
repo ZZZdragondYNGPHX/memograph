@@ -5,7 +5,7 @@ import { createEmptyManualOverrides } from '../types/graph';
 import type { RecallSnapshot } from '../types/recall';
 import { devLogger, redactText } from './devLogger';
 import { hashChatId } from './hash';
-import { buildEventRedaction, isFloorDeltaValid, normalizeEventAtom, resolveSourceEvent, type PathLocked } from './ledger';
+import { alertKnowledgeEdgeId, buildEventRedaction, hasValidAlertKnowledgeId, isAlertKnowledge, isFloorDeltaValid, normalizeEventAtom, removeAddedEdge, resolveSourceEvent, type PathLocked } from './ledger';
 import {
   CHAPTER_VECTOR_BUCKET,
   DELTA_BUCKET_SIZE,
@@ -45,6 +45,11 @@ export { parseManifest };
 
 type SimulationMutator = (current: ManualSimulationOverrides) => ManualSimulationOverrides | void;
 type CovenantMutation = ManualCovenantOverrides | void | false;
+interface CovenantMutationContext {
+  loadDeltas: () => Promise<FloorDelta[]>;
+  loadOverrides: () => Promise<ManualGraphOverrides>;
+  updateOverrides: (updater: (current: ManualGraphOverrides) => void) => Promise<ManualGraphOverrides>;
+}
 
 export interface StoredEmbedding { vector: Float32Array; extractedAt: number }
 export interface DeltaStatusUpdate {
@@ -215,12 +220,42 @@ function referencesAffectedSource(value: { source?: SimulationSource; sourcePath
   return !!(value.source && affected(value.source) || value.sourcePath?.some(affected));
 }
 
+function pruneAddedEdges(overrides: ManualGraphOverrides, deltas: FloorDelta[] = [], affected?: AffectedSource): boolean {
+  const removed = new Set<string>();
+  for (const edge of Object.values(overrides.addedEdges ?? {})) {
+    if (affected ? affected({ floorId: edge.sourceFloor, swipeId: edge.sourceSwipeId }) : isAlertKnowledge(edge)) removed.add(edge.id);
+  }
+  if (affected && overrides.addedEdges) for (const delta of deltas) for (const alert of delta.continuityAlerts ?? []) {
+    if (referencesAffectedSource(alert, affected)) {
+      const id = alertKnowledgeEdgeId(alert.id);
+      if (overrides.addedEdges[id]) removed.add(id);
+    }
+  }
+  for (const id of removed) delete overrides.addedEdges?.[id];
+  if (overrides.alertKnowledgeGrants) {
+    overrides.alertKnowledgeGrants = overrides.alertKnowledgeGrants.filter(grant => {
+      const edge = grant.edge;
+      if (affected && !referencesAffectedSource(grant, affected)
+        && (!edge || !affected({ floorId: edge.sourceFloor, swipeId: edge.sourceSwipeId }))) return true;
+      removed.add(grant.id);
+      return false;
+    });
+  }
+  if (!removed.size) return false;
+  // Legacy branches can share an edge ID. Preserve edits while another grant still owns it.
+  for (const grant of overrides.alertKnowledgeGrants ?? []) if (grant.active) removed.delete(grant.id);
+  for (const id of Object.keys(overrides.addedEdges ?? {})) removed.delete(id);
+  for (const id of removed) removeAddedEdge(overrides, id);
+  overrides.deletedEdgeIds = overrides.deletedEdgeIds.filter(id => !removed.has(id));
+  return true;
+}
+
 function pruneSwipeOverrides(overrides: ManualGraphOverrides, deltas: FloorDelta[], floorId: number, affected: AffectedSource): boolean {
   const affectedKey = (key: string) => {
     const [floor, swipe] = key.split(':').map(Number);
     return affected({ floorId: floor, swipeId: swipe });
   };
-  let changed = false;
+  let changed = pruneAddedEdges(overrides, deltas, affected);
   for (const key of Object.keys(overrides.floorTimeMarks ?? {})) {
     if (!affectedKey(key)) continue;
     delete overrides.floorTimeMarks![key];
@@ -343,11 +378,13 @@ const entitySchema = { ...common, name: text, kind: oneOf('character', 'item', '
 const eventSchema = { ...common, floorId: floor, swipeId: floor, modality: oneOf('FACT', 'CLAIM', 'BELIEF', 'PLAN'), actorIds: strings, targetIds: strings, atom: text, causalNotes: text, sceneTag: text, verbatimQuotes: strings, openLoop, mvuDiffNotes: strings, mvuDiscrepancy: text, retrievalCues, salience: finite, embedding: vector };
 const edgeSchema = { ...common, kind: oneOf('STATE', 'CAUSES', 'ENABLES', 'FULFILLS', 'CONTRADICTS', 'KNOWS', 'UNAWARE_OF', 'MISBELIEVES', 'CONCEALS', 'SYNONYM'), fromId: text, toId: text, label: text, detail: text, validFromFloor: floor, invalidAtFloor: floor, sourceFloor: floor, sourceSwipeId: floor, weight: finite };
 const spanSchema = { id: text, floorId: floor, swipeId: floor, role: oneOf('user', 'assistant'), speaker: text, text, entityIds: strings, eventIds: strings, embedding: vector };
-const records = (schema: Record<string, Validator>): Validator => value => {
+const requiredEdgeFields = ['id', 'kind', 'fromId', 'toId', 'label', 'validFromFloor', 'sourceFloor', 'sourceSwipeId', 'weight'];
+const records = (schema: Record<string, Validator>, required: string[] = []): Validator => value => {
   if (!object(value)) return false;
   for (const [key, patch] of Object.entries(value)) {
     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw new Error('备份含非法修正 ID');
-    fields(patch, schema, [], `人工修正 ${key}`);
+    fields(patch, schema, required, `人工修正 ${key}`);
+    if (required.includes('id') && (patch as { id: string }).id !== key) throw new Error('备份新增边 ID 与键不匹配');
   }
   return true;
 };
@@ -375,7 +412,7 @@ export function parseExportBundle(json: string): GraphExportBundle {
       if (event.floorId !== delta.floorId || event.swipeId !== delta.swipeId) throw new Error('备份 EventNode 楼层不匹配');
     }
     for (const edge of delta.upsertEdges) {
-      fields(edge, edgeSchema, ['id', 'kind', 'fromId', 'toId', 'label', 'validFromFloor', 'sourceFloor', 'sourceSwipeId', 'weight'], 'GraphEdge');
+      fields(edge, edgeSchema, requiredEdgeFields, 'GraphEdge');
       if (edge.sourceFloor !== delta.floorId || edge.sourceSwipeId !== delta.swipeId) throw new Error('备份 GraphEdge 楼层不匹配');
     }
     for (const span of delta.evidenceSpans) {
@@ -424,8 +461,16 @@ export function parseExportBundle(json: string): GraphExportBundle {
       actorIds: strings, targetIds: strings, secretTexts: strings, triggerCondition: text }, [], 'deletedEventRedactions');
     return ['proseHash', 'atom', 'eventId', 'secretTexts'].some(key => Object.hasOwn(redaction, key));
   });
-  const overridesSchema = { floorTimeMarks, lockedSnapshots: snapshots, entityPatches: records(entitySchema), eventPatches: records(eventSchema), edgePatches: records(edgeSchema), deletedEntityIds: strings, deletedEventIds: strings, deletedEventPaths, deletedEventRedactions, deletedEdgeIds: strings, mergedEntities: merged };
-  fields(bundle.manualOverrides, overridesSchema, Object.keys(overridesSchema).filter(key => !['lockedSnapshots', 'floorTimeMarks', 'deletedEventPaths', 'deletedEventRedactions'].includes(key)), 'manualOverrides');
+  const alertKnowledgeGrants: Validator = value => Array.isArray(value) && value.every(grant => {
+    fields(grant, { id: simId, alertId: simId, active: bool, edge: object, sourcePath: simPaths, createdAt: finite },
+      ['id', 'alertId', 'active', 'sourcePath', 'createdAt'], 'alertKnowledgeGrants');
+    if (!hasValidAlertKnowledgeId(grant)) return false;
+    if (grant.edge === undefined) return !grant.active;
+    fields(grant.edge, edgeSchema, requiredEdgeFields, 'alertKnowledgeGrants.edge');
+    return grant.edge.id === grant.id;
+  });
+  const overridesSchema = { floorTimeMarks, lockedSnapshots: snapshots, entityPatches: records(entitySchema), eventPatches: records(eventSchema), edgePatches: records(edgeSchema), addedEdges: records(edgeSchema, requiredEdgeFields), alertKnowledgeGrants, deletedEntityIds: strings, deletedEventIds: strings, deletedEventPaths, deletedEventRedactions, deletedEdgeIds: strings, mergedEntities: merged };
+  fields(bundle.manualOverrides, overridesSchema, Object.keys(overridesSchema).filter(key => !['lockedSnapshots', 'floorTimeMarks', 'deletedEventPaths', 'deletedEventRedactions', 'addedEdges', 'alertKnowledgeGrants'].includes(key)), 'manualOverrides');
   if (bundle.simulation !== undefined) validateSimulationSlice(bundle.simulation, bundle.chatId as string);
   if (bundle.covenants !== undefined) {
     fields(bundle.covenants, { overrides: object }, ['overrides'], 'covenants');
@@ -555,7 +600,7 @@ const continuityAlert = covenantObject('alert', {
   id: simId, kind: oneOf('epistemic_leak', 'canon_contradiction', 'covenant_breach', 'covenant_missed', 'timeline_paradox'),
   severity: oneOf('high', 'medium', 'low'), floorId: floor, swipeId: floor, title: text, summary: text, evidence: text,
   involvedEntityIds: covenantIds, relatedEventIds: covenantIds, resolution: alertResolution, createdAt: finite,
-}, { relatedEdgeIds: covenantIds, relatedCovenantId: simId, resolutionNote: text, sourcePath: simPaths, resolvedAt: finite });
+}, { epistemicMatch: oneOf('direct', 'overlap'), relatedEdgeIds: covenantIds, relatedCovenantId: simId, resolutionNote: text, sourcePath: simPaths, resolvedAt: finite });
 const covenantParticipant = covenantObject('participant', {
   entityId: simId, status: oneOf('originator', 'learned', 'suspected', 'misunderstood', 'revoked'), acquiredAtFloor: floor,
 }, { acquiredAtSwipeId: floor, sourceEventId: simId, detail: text, sourcePath: simPaths });
@@ -1158,7 +1203,7 @@ export class GraphStorage {
   /** A revision conflict reruns the mutator. Returning false skips the write. */
   async mutateCovenantOverrides(
     chatId: string,
-    mutator: (current: ManualCovenantOverrides, context: { loadDeltas: () => Promise<FloorDelta[]> }) => CovenantMutation | Promise<CovenantMutation>,
+    mutator: (current: ManualCovenantOverrides, context: CovenantMutationContext) => CovenantMutation | Promise<CovenantMutation>,
     signal?: AbortSignal,
     shouldProceed?: () => boolean,
   ): Promise<ManualCovenantOverrides> {
@@ -1169,11 +1214,21 @@ export class GraphStorage {
       signal?.throwIfAborted();
       if (shouldProceed && !shouldProceed()) return meta.overrides;
       const draft = structuredClone(meta.overrides);
-      const result = await mutator(draft, { loadDeltas: () => this.readAllDeltasUnlocked(chatId, manifest, signal) });
+      // Read both drafts under the same lock. A retry must rebuild both from the new manifest.
+      let graphMeta: ChatMetaPayload | undefined, nextMeta: ChatMetaPayload | undefined;
+      const loadGraph = async () => graphMeta ??= await this.readMetaUnlocked(chatId, manifest, signal);
+      const result = await mutator(draft, {
+        loadDeltas: () => this.readAllDeltasUnlocked(chatId, manifest, signal),
+        loadOverrides: async () => (await loadGraph()).overrides,
+        updateOverrides: async updater => {
+          nextMeta = await loadGraph();
+          return this.updateOverrides(chatId, updater, nextMeta);
+        },
+      });
       signal?.throwIfAborted();
       if (result === false) return meta.overrides;
       const overrides = structuredClone(validateCovenantOverrides(result === undefined ? draft : result));
-      const committed = await this.commitChatChangesUnlocked({ chatId, baseManifest: manifest,
+      const committed = await this.commitChatChangesUnlocked({ chatId, baseManifest: manifest, nextMeta,
         nextCovenantMeta: { ...meta, overrides }, signal, shouldProceed });
       return committed ? overrides : meta.overrides;
     });
@@ -1192,8 +1247,11 @@ export class GraphStorage {
   async resetCovenants(chatId: string, signal?: AbortSignal): Promise<void> {
     await withChatLock(chatId, async () => {
       const manifest = await this.readManifestUnlocked(chatId, signal);
-      if (!manifest?.covenantMetaFile) return;
-      await this.commitChatChangesUnlocked({ chatId, baseManifest: manifest, signal,
+      if (!manifest) return;
+      const meta = manifest.metaFile ? await this.readMetaUnlocked(chatId, manifest, signal) : undefined;
+      const changed = meta && pruneAddedEdges(meta.overrides);
+      if (!changed && !manifest.covenantMetaFile) return;
+      await this.commitChatChangesUnlocked({ chatId, baseManifest: manifest, signal, nextMeta: changed ? meta : undefined,
         nextCovenantMeta: { version: 2, chatId, overrides: createEmptyManualCovenantOverrides() } });
     });
   }
@@ -1582,7 +1640,10 @@ export class GraphStorage {
       const plan: CommitPlan = { chatId, baseManifest: manifest, signal, ...simulation, ...covenants };
       if (keptDeltas.length !== deltas.length) plan.dirtyDeltaBuckets = new Map([[dBucket, keptDeltas]]);
       if (keptVectors.length !== vectors.length) plan.dirtyVectorBuckets = new Map([[vBucket, keptVectors]]);
-      if (meta && pruneSwipeOverrides(meta.overrides, deltas, floorId, affected)) plan.nextMeta = meta;
+      // Later alerts in other buckets can still reference the deleted Swipe.
+      const sources = Object.values(meta?.overrides.addedEdges ?? {}).some(isAlertKnowledge)
+        ? await this.readAllDeltasUnlocked(chatId, manifest, signal) : deltas;
+      if (meta && pruneSwipeOverrides(meta.overrides, sources, floorId, affected)) plan.nextMeta = meta;
       if (plan.dirtyDeltaBuckets || plan.dirtyVectorBuckets || plan.nextMeta || simulation || covenants) {
         await this.commitChatChangesUnlocked(plan);
       }
@@ -1698,8 +1759,9 @@ export class GraphStorage {
         }
       }
 
-      const overridesChanged = Boolean(meta && overrides && JSON.stringify(overrides) !== overridesBefore);
       const affected: AffectedSource = source => source.floorId >= floorId;
+      if (overrides) pruneAddedEdges(overrides, preInvalidationDeltas, affected);
+      const overridesChanged = Boolean(meta && overrides && JSON.stringify(overrides) !== overridesBefore);
       const [simulationChanges, covenantChanges] = await Promise.all([
         this.simulationInvalidationPlanUnlocked(chatId, affected, manifest, 'floor'),
         this.covenantInvalidationPlanUnlocked(chatId, affected, manifest, 'floor'),
@@ -1841,7 +1903,12 @@ export class GraphStorage {
     });
   }
 
-  async updateOverrides(chatId: string, updater: (current: ManualGraphOverrides) => void): Promise<ManualGraphOverrides> {
+  async updateOverrides(chatId: string, updater: (current: ManualGraphOverrides) => void, staged?: ChatMetaPayload): Promise<ManualGraphOverrides> {
+    // The enclosing covenant mutation publishes the staged graph and resolution together.
+    if (staged) {
+      updater(staged.overrides);
+      return structuredClone(staged.overrides);
+    }
     return withChatLock(chatId, async () => {
       const manifest = await this.ensureManifestUnlocked(chatId);
       const meta = await this.readMetaUnlocked(chatId, manifest);
@@ -2047,6 +2114,11 @@ export class GraphStorage {
       }
     }
     if (stalePaths.size) {
+      const affected = (source: SimulationSource) => stalePaths.has(`${source.floorId}:${source.swipeId}`);
+      pruneAddedEdges(overrides, bundle.deltas, affected);
+      if (bundle.covenants) {
+        bundle.covenants.overrides.alertResolutions = bundle.covenants.overrides.alertResolutions.filter(op => !referencesAffectedSource(op, affected));
+      }
       const removedIds = new Set<string>();
       overrides.deletedEventIds = overrides.deletedEventIds.filter(id => {
         const match = id.match(/^EV_(\d+)_(\d+)_/);

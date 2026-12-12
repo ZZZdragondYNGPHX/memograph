@@ -1,6 +1,7 @@
 import { replayTimeline } from './timeline';
+import { hashJson } from './hash';
 import { createEmptyManualOverrides } from '../types/graph';
-import type { DeletedEventRedaction, EntityNode, EventNode, FloorDelta, FloorDeltaStatus, GraphEdge, ManualGraphOverrides, ProjectedGraph } from '../types/graph';
+import type { AlertKnowledgeGrant, DeletedEventRedaction, EntityNode, EventNode, FloorDelta, FloorDeltaStatus, GraphEdge, ManualGraphOverrides, ProjectedGraph } from '../types/graph';
 
 export function isFloorDeltaValid<T extends Pick<FloorDelta, 'proseHash' | 'status'>>(delta: T | null | undefined): delta is T {
   return !!delta && delta.proseHash !== '' && delta.status !== 'error' && delta.status !== 'pending';
@@ -17,6 +18,11 @@ type LockKind = 'entities' | 'events' | 'edges';
 type LockNode = EntityNode | EventNode | GraphEdge;
 type LockPath = ProjectedGraph['activeFloorSwipes'];
 export type PathLocked<T> = T & { lockPath?: LockPath };
+// A lock taken after confirmation must capture the restriction before the derived expiry.
+const beforeGrant = new WeakMap<GraphEdge, GraphEdge>();
+export function getEdgeBeforeAlertGrant(edge: GraphEdge): GraphEdge {
+  return beforeGrant.get(edge) ?? edge;
+}
 const updatesNode = (delta: FloorDelta, kind: LockKind, id: string): boolean => kind === 'entities'
   ? delta.upsertEntities.some(node => node.id === id)
   : kind === 'events' ? delta.upsertEvents.some(node => node.id === id) || delta.resolveLoopIds.some(patch => patch.eventId === id)
@@ -28,6 +34,7 @@ function snapshotFloors(kind: LockKind, node: LockNode): number[] {
 }
 /** Keep provenance with the saved snapshot, without adding runtime fields to graph nodes. */
 export function captureLockedSnapshot<T extends LockNode>(kind: LockKind, node: T, paths: LockPath, deltas: FloorDelta[], mergedEntities: ManualGraphOverrides['mergedEntities'] = {}): PathLocked<T> {
+  if ('sourceFloor' in node) node = getEdgeBeforeAlertGrant(node) as T;
   const floors = new Set(snapshotFloors(kind, node));
   const entityIds = new Set([node.id]);
   if (kind === 'entities') for (const sourceId of Object.keys(mergedEntities)) {
@@ -45,12 +52,21 @@ export function captureLockedSnapshot<T extends LockNode>(kind: LockKind, node: 
   return structuredClone({ ...node, locked: true, lockPath: paths.filter(path => floors.has(path.floorId)) });
 }
 
-export interface ProjectionOptions { currentProseHashes?: ReadonlyMap<number, string>; currentPairedUserProseHashes?: ReadonlyMap<number, string>; entityOnlyFloors?: ReadonlySet<number> }
+export interface ProjectionOptions {
+  currentProseHashes?: ReadonlyMap<number, string>;
+  currentPairedUserProseHashes?: ReadonlyMap<number, string>;
+  hiddenFloorIds?: ReadonlySet<number>;
+  entityOnlyFloors?: ReadonlySet<number>;
+  branchFloorSwipes?: ProjectedGraph['activeFloorSwipes'];
+  /** Delta provenance outside a historical slice, keyed by floor and Swipe. */
+  branchDeltaHashes?: ReadonlyMap<string, string>;
+}
 
 // Runtime-only provenance permits exact historical replay without changing persisted nodes.
 const projectionSources = new WeakMap<ProjectedGraph, {
   chatId: string; activeFloorSwipes: ProjectedGraph['activeFloorSwipes']; deltas: FloorDelta[];
   manualOverrides: ManualGraphOverrides; options: ProjectionOptions;
+  activeAlertGrants?: Map<string, AlertKnowledgeGrant>;
   projectedFloorEventIds?: Map<number, Set<string>>;
   skippedEventFloors?: Set<number>;
 }>();
@@ -249,6 +265,29 @@ export function collectRedactedEventIds(
   return ids;
 }
 
+export function resolveMergedEntityId(id: string, merged: ManualGraphOverrides['mergedEntities']): string {
+  const visited: string[] = [];
+  while (merged[id] && !visited.includes(id)) { visited.push(id); id = merged[id]; }
+  // A malformed imported cycle has one deterministic representative.
+  return visited.includes(id) ? [...visited.slice(visited.indexOf(id))].sort()[0] : id;
+}
+
+const alertKnowledgePrefix = 'R_ALERT_KNOWS_';
+export function alertKnowledgeEdgeId(alertId: string): string {
+  return alertKnowledgePrefix + hashJson([alertId]);
+}
+export const isAlertKnowledgeId = (id: string): boolean => id.startsWith(alertKnowledgePrefix);
+export const isAlertKnowledge = (edge: GraphEdge) => isAlertKnowledgeId(edge.id);
+export function hasValidAlertKnowledgeId({ id, alertId }: AlertKnowledgeGrant): boolean {
+  return id === alertKnowledgeEdgeId(alertId);
+}
+
+export function removeAddedEdge(overrides: ManualGraphOverrides, id: string) {
+  delete overrides.addedEdges?.[id];
+  delete overrides.edgePatches[id];
+  if (overrides.lockedSnapshots) delete overrides.lockedSnapshots.edges[id];
+}
+
 export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['activeFloorSwipes'], deltas: FloorDelta[], manualOverrides: ManualGraphOverrides = createEmptyManualOverrides(), options: ProjectionOptions = {}): ProjectedGraph {
   const embeddingKeys = new Map<string, string>(), embeddingVersions = new Map<string, number>(), invalidatedEmbeddingIds = new Set<string>();
   const graph: ProjectedGraph = { chatId, activeFloorSwipes: [...activeFloorSwipes].sort((a, b) => a.floorId - b.floorId), entities: new Map(), events: new Map(), edges: new Map(), spans: new Map(), floorDeltaStatus: new Map(), manualOverrides: structuredClone(manualOverrides), embeddingKeys, embeddingVersions, invalidatedEmbeddingIds };
@@ -259,6 +298,8 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
   }
   function upsert<T extends LockNode>(map: Map<string, T>, values: T[]) {
     for (const value of values) {
+      // Deltas can invalidate a grant, but cannot create or replace its reserved ID.
+      if ('sourceFloor' in value && isAlertKnowledgeId(value.id)) continue;
       const existing = map.get(value.id);
       if (existing && 'aliases' in existing && 'aliases' in value) {
         const mergedAliases = [...new Set([...existing.aliases, ...value.aliases])];
@@ -285,27 +326,81 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
       }
     }
   }
-  const floorProseHashes = new Map<number, string>();
+  const activePaths = new Map(activeFloorSwipes.map(path => [path.floorId, path.swipeId]));
+  const branchPaths = options.branchFloorSwipes ? new Map(options.branchFloorSwipes.map(path => [path.floorId, path.swipeId])) : activePaths;
+  const floorProseHashes = new Map<number, string>(), blockedFloors = new Set<number>();
   for (const path of graph.activeFloorSwipes) {
     const delta = newest.get(`${path.floorId}:${path.swipeId}`);
+    if (delta?.proseHash === '') blockedFloors.add(path.floorId);
     const proseHash = options.currentProseHashes?.get(path.floorId) ?? (delta?.proseHash || undefined);
     if (proseHash) floorProseHashes.set(path.floorId, proseHash);
   }
   graph.floorProseHashes = floorProseHashes;
-  const blockedFloors = new Set<number>(), deletedEventFloors = collectDeletedEventFloors(graph, [...newest.values()], options.currentProseHashes);
+  // A decision can be made after the historical cut. Only its branch identity crosses the cut.
+  const matchesBranch = (path: AlertKnowledgeGrant['sourcePath']) => path.every(({ floorId, swipeId, proseHash }) => {
+    if (branchPaths.get(floorId) !== swipeId || blockedFloors.has(floorId)) return false;
+    const key = `${floorId}:${swipeId}`;
+    const deltaHash = newest.get(key)?.proseHash ?? options.branchDeltaHashes?.get(key);
+    if (deltaHash === '') return false;
+    const hash = floorProseHashes.get(floorId) ?? (options.currentProseHashes ? options.currentProseHashes.get(floorId) : deltaHash);
+    return !proseHash || (hash === undefined ? options.currentProseHashes === undefined : hash === proseHash);
+  });
+  const additions = new Map(Object.entries(manualOverrides.addedEdges ?? {}));
+  const activeAlertGrants = new Map<string, AlertKnowledgeGrant>();
+  const decisions = (graph.manualOverrides.alertKnowledgeGrants ?? []).filter(grant => matchesBranch(grant.sourcePath))
+    .sort((a, b) => a.createdAt - b.createdAt);
+  for (const grant of decisions) {
+    if (!hasValidAlertKnowledgeId(grant)) continue;
+    // The path selects the latest decision. Floor invalidations always target the same edge ID.
+    if (grant.active && grant.edge) {
+      activeAlertGrants.set(grant.id, grant);
+      additions.set(grant.id, grant.edge);
+    } else {
+      activeAlertGrants.delete(grant.id);
+      additions.delete(grant.id);
+    }
+  }
+  const additionsByFloor = new Map<number, GraphEdge[]>();
+  for (const [id, edge] of additions) {
+    if (activePaths.get(edge.sourceFloor) !== edge.sourceSwipeId || blockedFloors.has(edge.sourceFloor)
+      || options.entityOnlyFloors?.has(edge.sourceFloor)) continue;
+    if (isAlertKnowledgeId(id)) {
+      const grant = activeAlertGrants.get(id);
+      const delta = newest.get(`${edge.sourceFloor}:${edge.sourceSwipeId}`);
+      const hidden = options.hiddenFloorIds;
+      if (hidden?.has(edge.sourceFloor) || !isFloorDeltaValid(delta) || delta.proseHash !== floorProseHashes.get(edge.sourceFloor)) continue;
+      if (delta.pairedUserProseHash && (!activePaths.has(delta.floorId - 1) || hidden?.has(delta.floorId - 1))) continue;
+      if (hidden?.size && delta.evidenceSpans.some(span => span.role === 'user' && hidden.has(span.floorId))) continue;
+      const alert = delta.continuityAlerts?.find(item => item.kind === 'epistemic_leak'
+        && item.floorId === edge.sourceFloor && item.swipeId === edge.sourceSwipeId
+        && (grant ? item.id === grant.alertId : alertKnowledgeEdgeId(item.id) === id));
+      if (!alert || (alert.sourcePath && !matchesBranch(alert.sourcePath))) continue;
+      if (grant && (edge.id !== id
+        || edge.fromId !== alert.involvedEntityIds[0] || edge.toId !== alert.relatedEventIds[0])) continue;
+    }
+    const group = additionsByFloor.get(edge.sourceFloor) ?? [];
+    group.push({ ...edge, id });
+    additionsByFloor.set(edge.sourceFloor, group);
+  }
+  const deletedEventFloors = collectDeletedEventFloors(graph, [...newest.values()], options.currentProseHashes);
   const projectedFloorEventIds = new Map<number, Set<string>>(), skippedEventFloors = new Set<number>();
   for (const path of graph.activeFloorSwipes) {
     const delta = newest.get(`${path.floorId}:${path.swipeId}`);
     graph.floorDeltaStatus.set(path.floorId, effectiveFloorDeltaStatus(delta));
-    if (!delta) continue;
+    const added = additionsByFloor.get(path.floorId);
+    if (!delta) {
+      for (const edge of added ?? []) graph.edges.set(edge.id, edge);
+      continue;
+    }
     projectedFloorEventIds.set(path.floorId, new Set(delta.upsertEvents.map(event => event.id)));
-    if (delta.proseHash === '') { blockedFloors.add(path.floorId); skippedEventFloors.add(path.floorId); continue; }
+    if (blockedFloors.has(path.floorId)) { skippedEventFloors.add(path.floorId); continue; }
     upsert(graph.entities, delta.upsertEntities);
     for (const entity of delta.upsertEntities) { embeddingKeys.set(entity.id, `${path.floorId}::${path.swipeId}::entity::${entity.id}`); embeddingVersions.set(entity.id, delta.extractedAt); }
     if (options.entityOnlyFloors?.has(path.floorId)) { skippedEventFloors.add(path.floorId); continue; }
     upsert(graph.events, delta.upsertEvents);
     for (const event of delta.upsertEvents) { embeddingKeys.set(event.id, `${path.floorId}::${path.swipeId}::event::${event.id}`); embeddingVersions.set(event.id, delta.extractedAt); }
     upsert(graph.edges, delta.upsertEdges);
+    for (const edge of added ?? []) graph.edges.set(edge.id, edge);
     for (const span of delta.evidenceSpans) {
       graph.spans.set(span.id, { ...span, ...(span.embedding !== undefined ? { embedding: [...span.embedding] } : {}), entityIds: [...span.entityIds], eventIds: [...span.eventIds] });
       embeddingKeys.set(span.id, `${path.floorId}::${path.swipeId}::span::${span.id}`);
@@ -313,14 +408,13 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
     }
     for (const patch of delta.invalidateEdgeIds) {
       const edge = graph.edges.get(patch.edgeId);
-      if (edge) edge.invalidAtFloor = patch.invalidAtFloor;
+      if (edge && !(edge.locked && isAlertKnowledgeId(edge.id))) edge.invalidAtFloor = patch.invalidAtFloor;
     }
     for (const patch of delta.resolveLoopIds) {
       const event = graph.events.get(patch.eventId);
       if (event?.openLoop) Object.assign(event.openLoop, { status: patch.status, resolvedAtFloor: patch.resolvedAtFloor });
     }
   }
-  const activePaths = new Map(activeFloorSwipes.map(path => [path.floorId, path.swipeId]));
   const pathValid = (path: LockPath[number], kind: LockKind) => activePaths.get(path.floorId) === path.swipeId
     && newest.has(`${path.floorId}:${path.swipeId}`) && !blockedFloors.has(path.floorId)
     && (kind === 'entities' || !options.entityOnlyFloors?.has(path.floorId));
@@ -355,6 +449,7 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
   }
   function patches<T extends LockNode>(map: Map<string, T>, patchMap: Record<string, Partial<T>>, kind: LockKind) {
     for (const [id, patch] of Object.entries(patchMap)) if (map.has(id)) {
+      if (kind === 'edges' && isAlertKnowledgeId(id)) continue;
       const complete = kind === 'entities' ? 'firstFloor' in patch && 'lastFloor' in patch : kind === 'events' ? 'floorId' in patch && 'swipeId' in patch : 'sourceFloor' in patch && 'sourceSwipeId' in patch;
       if (patch.locked && complete && !snapshotValid(kind, patch as T)) continue;
       const merged = { ...map.get(id)!, ...structuredClone(patch), id };
@@ -395,15 +490,11 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
     if (activePaths.get(snapshot.floorId) === snapshot.swipeId && snapshotValid('events', snapshot)) restore(graph.events, snapshot);
   }
   for (const snapshot of Object.values(manualOverrides.lockedSnapshots?.edges ?? {})) {
-    if (activePaths.get(snapshot.sourceFloor) === snapshot.sourceSwipeId && snapshotValid('edges', snapshot)) restore(graph.edges, snapshot);
+    if (isAlertKnowledgeId(snapshot.id) || activePaths.get(snapshot.sourceFloor) !== snapshot.sourceSwipeId || !snapshotValid('edges', snapshot)) continue;
+    restore(graph.edges, snapshot);
   }
 
-  const resolveMergedTarget = (id: string): string => {
-    const visited: string[] = [];
-    while (manualOverrides.mergedEntities[id] && !visited.includes(id)) { visited.push(id); id = manualOverrides.mergedEntities[id]; }
-    // A malformed imported cycle has one deterministic representative.
-    return visited.includes(id) ? [...visited.slice(visited.indexOf(id))].sort()[0] : id;
-  };
+  const resolveMergedTarget = (id: string) => resolveMergedEntityId(id, manualOverrides.mergedEntities);
   const canonical = (originalId: string): string => {
     const resolved = resolveMergedTarget(originalId);
     return graph.entities.has(resolved) ? resolved : originalId;
@@ -432,9 +523,28 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
     event.targetIds = [...new Set(event.targetIds.map(canonical))].filter(id => graph.entities.has(id));
   }
   const exists = (id: string) => graph.entities.has(id) || graph.events.has(id);
+  const grants = new Map<string, number[]>();
+  const pair = (edge: GraphEdge) => JSON.stringify([edge.fromId, edge.toId]);
   for (const [id, edge] of graph.edges) {
     edge.fromId = canonical(edge.fromId); edge.toId = canonical(edge.toId);
-    if (manualOverrides.deletedEdgeIds.includes(id) || !exists(edge.fromId) || !exists(edge.toId)) graph.edges.delete(id);
+    if ((manualOverrides.deletedEdgeIds.includes(id) && !activeAlertGrants.has(id)) || !exists(edge.fromId) || !exists(edge.toId)) graph.edges.delete(id);
+    else if (edge.kind === 'KNOWS' && isAlertKnowledgeId(id) && (edge.invalidAtFloor ?? Infinity) > Math.max(edge.sourceFloor, edge.validFromFloor)) {
+      const key = pair(edge), floors = grants.get(key) ?? [];
+      floors.push(edge.validFromFloor);
+      grants.set(key, floors);
+    }
+  }
+  // Derive expiry from this projection only, after locks, merges and deletions.
+  if (grants.size) for (const edge of graph.edges.values()) {
+    if (edge.kind !== 'UNAWARE_OF' && edge.kind !== 'MISBELIEVES') continue;
+    const start = Math.max(edge.sourceFloor, edge.validFromFloor);
+    let expiry = edge.invalidAtFloor ?? Infinity;
+    for (const floor of grants.get(pair(edge)) ?? []) if (floor >= start) expiry = Math.min(expiry, floor);
+    if (expiry < (edge.invalidAtFloor ?? Infinity)) {
+      const projected = { ...edge, invalidAtFloor: expiry };
+      beforeGrant.set(projected, edge);
+      graph.edges.set(edge.id, projected);
+    }
   }
   for (const [id, span] of graph.spans) {
     span.entityIds = [...new Set(span.entityIds.map(canonical))].filter(id => graph.entities.has(id));
@@ -450,6 +560,6 @@ export function projectGraph(chatId: string, activeFloorSwipes: ProjectedGraph['
   }
   graph.floorActiveEntityIds = floorActiveEntityIds;
   graph.timeline = replayTimeline(graph.activeFloorSwipes, newest, blockedFloors, options.entityOnlyFloors, manualOverrides.floorTimeMarks);
-  projectionSources.set(graph, { chatId, activeFloorSwipes: graph.activeFloorSwipes, deltas, manualOverrides: graph.manualOverrides, options, projectedFloorEventIds, skippedEventFloors });
+  projectionSources.set(graph, { chatId, activeFloorSwipes: graph.activeFloorSwipes, deltas, manualOverrides: graph.manualOverrides, options, activeAlertGrants, projectedFloorEventIds, skippedEventFloors });
   return graph;
 }

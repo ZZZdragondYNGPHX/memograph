@@ -177,10 +177,22 @@ export interface DeletedEventRedaction {
   triggerCondition?: string;
 }
 
+export interface AlertKnowledgeGrant {
+  id: string;
+  alertId: string;
+  active: boolean;
+  /** Active grants retain the actor ID from the original alert, before any merge. */
+  edge?: GraphEdge;
+  sourcePath: Array<{ floorId: number; swipeId: number; proseHash?: string }>;
+  createdAt: number;
+}
+
 export interface ManualGraphOverrides {
   floorTimeMarks?: Record<string, FloorTimeMark | null>;
   entityPatches: Record<string, Partial<EntityNode>>;
   eventPatches: Record<string, Partial<EventNode>>;
+  addedEdges?: Record<string, GraphEdge>;
+  alertKnowledgeGrants?: AlertKnowledgeGrant[];
   edgePatches: Record<string, Partial<GraphEdge>>;
   lockedSnapshots?: LockedSnapshots;
   deletedEntityIds: string[];

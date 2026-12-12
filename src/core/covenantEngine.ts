@@ -103,6 +103,8 @@ export interface CovenantProjectionInput {
   chatId?: string;
   activeFloorSwipes?: SimulationSource[];
   activeProseHashes?: ReadonlyMap<number, string>;
+  /** Re-extraction can see later decisions about earlier alerts, but never later story events. */
+  alertResolutionPath?: readonly SimulationSource[];
   hiddenFloorIds?: ReadonlySet<number>;
   pairedUserHash?: (floorId: number) => string | undefined;
   deltas: FloorDelta[];
@@ -198,7 +200,7 @@ export function projectCovenants(input: CovenantProjectionInput): ProjectedCoven
   // Manual creations must be available to later floors. Keep one write order across all operation kinds.
   const operations = [
     ...manualOverrides.creations, ...manualOverrides.patches, ...manualOverrides.locks, ...manualOverrides.vetoes,
-    ...manualOverrides.participantUpdates, ...manualOverrides.outcomeOverrides, ...manualOverrides.alertResolutions,
+    ...manualOverrides.participantUpdates, ...manualOverrides.outcomeOverrides,
     ...manualOverrides.deletions.map(op => ({ ...op, deleted: true })),
   ].filter(op => matches(op.sourcePath)).sort((a, b) => a.createdAt - b.createdAt).map(op => ({
     op, floorId: op.sourcePath?.length ? op.sourcePath.reduce((last, source) => Math.max(last, source.floorId), -1)
@@ -211,15 +213,6 @@ export function projectCovenants(input: CovenantProjectionInput): ProjectedCoven
       const { op, floorId } = operations[cursor];
       if (floorId > floor) break;
       cursor++;
-      if ('alertId' in op) {
-        const alert = alerts.get(op.alertId);
-        if (alert) {
-          alert.resolution = op.resolution;
-          alert.resolutionNote = op.note;
-          alert.resolvedAt = op.resolution === 'open' ? undefined : op.createdAt;
-        }
-        continue;
-      }
       if ('participants' in op) {
         if (visibleSource(op)) {
           deleted.delete(op.id);
@@ -325,6 +318,18 @@ export function projectCovenants(input: CovenantProjectionInput): ProjectedCoven
       const rejectedReply = delta?.pairedUserProseHash && delta.covenantUpdates?.some(update => update.covenantId === record.id
         && (update.outcome === 'intercepted' || update.outcome === 'answered'));
       expireOffer(record, rejectedReply ? floorId : throughFloor, index);
+    }
+  }
+  if (alerts.size && manualOverrides.alertResolutions.length) {
+    const branch = input.alertResolutionPath;
+    const swipes = branch ? new Map(branch.map(s => [s.floorId, s.swipeId])) : active;
+    const prose = branch ? new Map(branch.map(s => [s.floorId, s.proseHash ?? ''])) : hashes;
+    for (const op of [...manualOverrides.alertResolutions].sort((a, b) => a.createdAt - b.createdAt)) {
+      const alert = alerts.get(op.alertId);
+      if (!alert || !matchesBranchSourcePath(op.sourcePath, swipes, prose)) continue;
+      alert.resolution = op.resolution;
+      alert.resolutionNote = op.note;
+      alert.resolvedAt = op.resolution === 'open' ? undefined : op.createdAt;
     }
   }
   for (const record of covenants.values()) {

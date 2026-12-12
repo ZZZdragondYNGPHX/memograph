@@ -20,11 +20,13 @@ import {
   XCircle,
 } from 'lucide-preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { getEdgeBeforeAlertGrant } from '../../core/ledger';
 import type {
   ContinuityAlert,
   EdgeKind,
   EntityKind,
   EventModality,
+  GraphEdge,
   MemoGraphController,
   ProjectedCovenantState,
   ProjectedGraph,
@@ -247,13 +249,27 @@ export function NodeInspector({
     eventQuotesKey,
   ]);
 
+  const currentExpectedBranch = useMemo(
+    () =>
+      graph?.activeFloorSwipes.map((item) => {
+        const proseHash = graph.floorProseHashes?.get(item.floorId);
+        return {
+          floorId: item.floorId,
+          swipeId: item.swipeId,
+          ...(proseHash !== undefined ? { proseHash } : {}),
+        };
+      }),
+    [graph?.activeFloorSwipes, graph?.floorProseHashes],
+  );
+
   useEffect(() => {
     if (!edge) return;
+    const baseEdge = getEdgeBeforeAlertGrant(edge);
     setEdgeKind(edge.kind);
     setEdgeLabel(edge.label);
     setEdgeDetail(edge.detail ?? '');
     setEdgeInvalidFloor(
-      edge.invalidAtFloor !== undefined ? String(edge.invalidAtFloor) : '',
+      baseEdge.invalidAtFloor !== undefined ? String(baseEdge.invalidAtFloor) : '',
     );
   }, [selection?.kind, selection?.id, edge]);
 
@@ -367,21 +383,30 @@ export function NodeInspector({
           },
         });
       } else if (edge) {
+        const baseEdge = getEdgeBeforeAlertGrant(edge);
         const parsedInvalid =
           edgeInvalidFloor.trim() === '' ? undefined : Number(edgeInvalidFloor);
-        await controller.applyManualOverride({
-          type: 'patch_edge',
-          edgeId: edge.id,
-          patch: {
-            kind: edgeKind,
-            label: edgeLabel.trim() || edge.label,
-            detail: edgeDetail.trim() || undefined,
-            invalidAtFloor:
-              parsedInvalid !== undefined && !Number.isNaN(parsedInvalid)
-                ? parsedInvalid
-                : undefined,
-          },
-        });
+        const nextInvalid =
+          parsedInvalid !== undefined && !Number.isNaN(parsedInvalid)
+            ? parsedInvalid
+            : undefined;
+        const nextLabel = edgeLabel.trim() || edge.label;
+        const nextDetail = edgeDetail.trim() || undefined;
+        const patch: Partial<GraphEdge> = {};
+        if (edgeKind !== edge.kind) patch.kind = edgeKind;
+        if (nextLabel !== edge.label) patch.label = nextLabel;
+        if (nextDetail !== (edge.detail || undefined)) patch.detail = nextDetail;
+        if (nextInvalid !== baseEdge.invalidAtFloor) patch.invalidAtFloor = nextInvalid;
+        if (Object.keys(patch).length > 0) {
+          await controller.applyManualOverride(
+            {
+              type: 'patch_edge',
+              edgeId: edge.id,
+              patch,
+            },
+            currentExpectedBranch ? { expectedBranch: currentExpectedBranch } : undefined,
+          );
+        }
       }
     } finally {
       setSaving(false);
@@ -403,10 +428,13 @@ export function NodeInspector({
           eventId: event.id,
         });
       } else if (edge) {
-        await controller.applyManualOverride({
-          type: 'toggle_lock_edge',
-          edgeId: edge.id,
-        });
+        await controller.applyManualOverride(
+          {
+            type: 'toggle_lock_edge',
+            edgeId: edge.id,
+          },
+          currentExpectedBranch ? { expectedBranch: currentExpectedBranch } : undefined,
+        );
       }
     } finally {
       setLocking(false);
@@ -426,7 +454,10 @@ export function NodeInspector({
       } else if (event) {
         await controller.applyManualOverride({ type: 'delete_event', eventId: event.id });
       } else if (edge) {
-        await controller.applyManualOverride({ type: 'delete_edge', edgeId: edge.id });
+        await controller.applyManualOverride(
+          { type: 'delete_edge', edgeId: edge.id },
+          currentExpectedBranch ? { expectedBranch: currentExpectedBranch } : undefined,
+        );
       }
       onClose();
     } finally {
@@ -1245,6 +1276,15 @@ export function NodeInspector({
                   value={edgeInvalidFloor}
                   onInput={(e) => setEdgeInvalidFloor((e.target as HTMLInputElement).value)}
                 />
+                {(() => {
+                  const baseEdge = getEdgeBeforeAlertGrant(edge);
+                  return edge.invalidAtFloor !== undefined &&
+                    edge.invalidAtFloor !== baseEdge.invalidAtFloor ? (
+                    <span class="mg-hint">
+                      当前受「确认已知情」派生效力于 #{edge.invalidAtFloor} 楼失效（撤销裁决后自动恢复）
+                    </span>
+                  ) : null;
+                })()}
               </div>
             </div>
 

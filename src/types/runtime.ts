@@ -13,7 +13,7 @@ import type {
   CognitiveStageSnapshot, ContinuityAlert, ContinuityAlertResolution, CovenantAction,
   ProjectedCovenantState, SwipeBranchDiffReport,
 } from './covenant';
-import type { ProjectedSimulation, SimulationInjectionSnapshot, SimulationMode, SimulationOverrideAction, TensionReason, TensionState } from './simulation';
+import type { ProjectedSimulation, SimulationInjectionSnapshot, SimulationMode, SimulationOverrideAction, SimulationSource, TensionReason, TensionState } from './simulation';
 import type {
   CleanResult,
   EmbeddingApiPreset,
@@ -121,6 +121,8 @@ export type ManualOverrideAction =
   | { type: 'toggle_lock_event'; eventId: string }
   | { type: 'toggle_lock_edge'; edgeId: string };
 
+export type ManualEditAction = ManualOverrideAction;
+
 export interface MemoGraphRuntimeState {
   initialized: boolean;
   workbenchOpen: boolean;
@@ -213,15 +215,16 @@ export interface MemoGraphController {
   extractPendingFloors(options?: { floorStart?: number; floorEnd?: number }): Promise<{ processed: number; failed: number; skipped?: number; cancelled?: boolean }>;
   reextractFloor(floorId: number): Promise<void>;
   cancelActiveJobs(): void;
-  runSimulationStep(options?: { mode?: 'ripple' | 'epoch'; timeAdvance?: FloorTimeMark; floorId?: number; expectedBranch?: ReadonlyArray<{ floorId: number; swipeId: number }> }): Promise<void>;
+  runSimulationStep(options?: { mode?: 'ripple' | 'epoch'; timeAdvance?: FloorTimeMark; floorId?: number; expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
   cancelSimulationJob(): void;
-  applySimulationOverride(action: SimulationOverrideAction, options?: { expectedBranch?: ReadonlyArray<{ floorId: number; swipeId: number }> }): Promise<void>;
+  applySimulationOverride(action: SimulationOverrideAction, options?: { expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
   resetCurrentChatSimulation(): Promise<void>;
   runSimulationInjectionPreview(): Promise<SimulationInjectionSnapshot | null>;
   toggleSimulationForCurrentChat(enabled: boolean): Promise<void>;
-  applyCovenantAction?(action: CovenantAction, options?: { expectedBranch?: ReadonlyArray<{ floorId: number; swipeId: number }> }): Promise<void>;
+  applyCovenantAction?(action: CovenantAction, options?: { expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
   createCovenantFromEvent?(eventId: string): Promise<void>;
-  resolveContinuityAlert?(alertId: string, resolution: ContinuityAlertResolution, note?: string): Promise<void>;
+  resolveContinuityAlert?(alertId: string, resolution: ContinuityAlertResolution, note?: string, options?: { expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
+  resolveContinuityAlerts?(alertIds: string[], resolution: ContinuityAlertResolution, note?: string, options?: { expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
   previewCognitiveStage?(queryOverride?: string): Promise<CognitiveStageSnapshot | null>;
   computeSwipeDiff?(floorId: number): Promise<SwipeBranchDiffReport | null>;
   resetCovenants?(): Promise<void>;
@@ -229,7 +232,8 @@ export interface MemoGraphController {
   syncTruncationRegexNow(): Promise<void>;
   runRecallPreview(queryOverride?: string): Promise<RecallSnapshot | null>;
 
-  applyManualOverride(action: ManualOverrideAction): Promise<void>;
+  applyManualEdit(action: ManualEditAction, options?: { expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
+  applyManualOverride(action: ManualOverrideAction, options?: { expectedBranch?: ReadonlyArray<SimulationSource> }): Promise<void>;
   getDuplicateEntitySuggestions(): Promise<DuplicateEntitySuggestion[]>;
   jumpToFloor(floorId: number): void;
   exportChatMemoryJson(options?: { includeEmbeddings?: boolean }): Promise<string>;

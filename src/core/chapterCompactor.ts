@@ -21,7 +21,12 @@ export function projectChapterGraph(chatId: string, activeFloorSwipes: ActivePat
     const delta = newest.get(`${path.floorId}:${path.swipeId}`);
     return isFloorDeltaValid(delta) ? [delta] : [];
   });
-  return projectGraph(chatId, paths, sources, overrides, options);
+  const branchFloorSwipes = options.branchFloorSwipes ?? activeFloorSwipes;
+  const branchDeltaHashes = options.branchDeltaHashes ?? new Map(branchFloorSwipes.flatMap(({ floorId, swipeId }) => {
+    const key = `${floorId}:${swipeId}`, delta = newest.get(key);
+    return delta ? [[key, delta.proseHash] as const] : [];
+  }));
+  return projectGraph(chatId, paths, sources, overrides, { ...options, branchFloorSwipes, branchDeltaHashes });
 }
 
 /** Fingerprints ignore chat storage keys, vector residency and timestamps; only the active extracted source matters. */

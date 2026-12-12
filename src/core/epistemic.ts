@@ -24,21 +24,31 @@ const currentFloor = (graph: ProjectedGraph) => Math.max(0, ...graph.activeFloor
 const active = (edge: GraphEdge, floor = Infinity) => edge.sourceFloor <= floor && edge.validFromFloor <= floor
   && (edge.invalidAtFloor === undefined || floor < edge.invalidAtFloor);
 
-export function assessActorKnowledge(graph: ProjectedGraph, actorId: string, targetId: string, options: { asOfFloor?: number } = {}): ActorKnowledge {
-  const floor = options.asOfFloor ?? currentFloor(graph);
-  const evidence = [...graph.edges.values()].filter(edge => edge.fromId === actorId && edge.toId === targetId && cognitiveKinds.has(edge.kind) && active(edge, floor));
-  const secret = [...graph.edges.values()].some(edge => edge.kind === 'CONCEALS' && edge.toId === targetId && active(edge, floor));
-  return actorKnowledge(graph, actorId, targetId, floor, evidence, secret);
+// Participation cannot restore forgotten knowledge or override ignorance at the time of the event.
+function suppressesDirectFact(history: GraphEdge[], floor: number, event: EventNode | undefined): boolean {
+  return history.some(edge => edge.sourceFloor <= floor && edge.validFromFloor <= floor && (
+    (edge.kind === 'KNOWS' && edge.invalidAtFloor !== undefined && edge.invalidAtFloor <= floor)
+    || (edge.kind === 'UNAWARE_OF' && edge.validFromFloor <= (event?.floorId ?? Infinity))
+  ));
 }
 
-function actorKnowledge(graph: ProjectedGraph, actorId: string, targetId: string, floor: number, evidence: GraphEdge[], secret: boolean): ActorKnowledge {
+export function assessActorKnowledge(graph: ProjectedGraph, actorId: string, targetId: string, options: { asOfFloor?: number } = {}): ActorKnowledge {
+  const floor = options.asOfFloor ?? currentFloor(graph);
+  const history = [...graph.edges.values()].filter(edge => edge.fromId === actorId && edge.toId === targetId && cognitiveKinds.has(edge.kind));
+  const secret = [...graph.edges.values()].some(edge => edge.kind === 'CONCEALS' && edge.toId === targetId && active(edge, floor));
+  return actorKnowledge(graph, actorId, targetId, floor, history, secret);
+}
+
+function actorKnowledge(graph: ProjectedGraph, actorId: string, targetId: string, floor: number, history: GraphEdge[], secret: boolean): ActorKnowledge {
   if ((graph.events.get(targetId)?.floorId ?? graph.entities.get(targetId)?.firstFloor ?? 0) > floor) {
     return { status: 'UNKNOWN', evidenceEdgeIds: [], evidenceEventIds: [], rationale: '目标尚未出现在该叙事切面' };
   }
+  const evidence = history.filter(edge => active(edge, floor));
   const kinds = new Set(evidence.map(edge => edge.kind));
   const event = graph.events.get(targetId);
   const eligibleEvent = event && event.floorId <= floor ? event : undefined;
-  const directFact = eligibleEvent?.modality === 'FACT' && eligibleEvent.actorIds.includes(actorId) && !secret;
+  const suppressedDirectFact = suppressesDirectFact(history, floor, eligibleEvent);
+  const directFact = eligibleEvent?.modality === 'FACT' && eligibleEvent.actorIds.includes(actorId) && !secret && !suppressedDirectFact;
   let status: KnowledgeStatus = 'UNKNOWN';
   // Explicit negative or mistaken evidence suppresses implicit participation.
   if (kinds.size > 1) status = 'CONFLICTED';
@@ -86,12 +96,13 @@ export function filterByPerspective(graph: ProjectedGraph, perspective: RecallPe
   const epistemicHighlights: NonNullable<WireEncodeInput['epistemicHighlights']> = [];
   const targets = new Set<string>(), cognitiveByPair = new Map<string, Map<string, GraphEdge[]>>(), concealersByTarget = new Map<string, Set<string>>();
   for (const edge of graph.edges.values()) {
-    if (!active(edge, floor)) continue;
+    if (edge.sourceFloor > floor || edge.validFromFloor > floor) continue;
     if (cognitiveKinds.has(edge.kind)) {
       const byTarget = cognitiveByPair.get(edge.fromId) ?? new Map<string, GraphEdge[]>();
-      const evidence = byTarget.get(edge.toId) ?? [];
-      evidence.push(edge); byTarget.set(edge.toId, evidence); cognitiveByPair.set(edge.fromId, byTarget); targets.add(edge.toId);
-    } else if (edge.kind === 'CONCEALS') {
+      const history = byTarget.get(edge.toId) ?? [];
+      history.push(edge); byTarget.set(edge.toId, history); cognitiveByPair.set(edge.fromId, byTarget);
+      if (active(edge, floor)) targets.add(edge.toId);
+    } else if (edge.kind === 'CONCEALS' && active(edge, floor)) {
       const concealers = concealersByTarget.get(edge.toId) ?? new Set<string>();
       concealers.add(edge.fromId); concealersByTarget.set(edge.toId, concealers); targets.add(edge.toId);
     }
@@ -128,8 +139,9 @@ export function filterByPerspective(graph: ProjectedGraph, perspective: RecallPe
       if (!ownBelief && ['UNAWARE', 'MISBELIEVED', 'CONFLICTED'].includes(knowledge.status)) return `${actor}: ${knowledge.status}`;
       const concealers = concealersByTarget.get(targetId);
       const concealed = !!concealers && (concealers.size > 1 || !concealers.has(actor));
-      const explicitKnows = (cognitiveByPair.get(actor)?.get(targetId) ?? []).some(edge => edge.kind === 'KNOWS');
-      const executor = event?.actorIds.includes(actor);
+      const history = cognitiveByPair.get(actor)?.get(targetId) ?? [];
+      const explicitKnows = history.some(edge => edge.kind === 'KNOWS' && active(edge, floor));
+      const executor = event?.actorIds.includes(actor) && !(event.modality === 'FACT' && suppressesDirectFact(history, floor, event));
       if (concealed && !explicitKnows && !executor) return `${actor}: concealed source without KNOWS`;
       if (event && knowledge.status === 'UNKNOWN' && !executor) return `${actor}: UNKNOWN without personal evidence`;
     }

@@ -4,7 +4,7 @@ import type { SimulationSource } from '../types/simulation';
 import { tokenize } from './bm25';
 import { canRelearnCovenant, projectCovenants } from './covenantEngine';
 import { hashJson } from './hash';
-import { getProjectionSource } from './ledger';
+import { getEdgeBeforeAlertGrant, getProjectionSource, resolveMergedEntityId } from './ledger';
 import { buildStateSlotIndex } from './temporal';
 import { normalizeFloorTimeMark } from './timeline';
 import { normalizeForIndex } from './tokenizer';
@@ -21,7 +21,8 @@ export interface ContinuityAuditInput {
 }
 
 const uncertain = /怀疑|猜测?|试探|不知(?:道|情)?|推测|假设|或许|可能|好像|似乎|也许|莫非|难道|是否|会不会|\b(?:guess|suspect|maybe|perhaps|might|wonder)\b/i;
-const witnessed = /目击|亲眼|目睹|听见|听到|听说|看到|看见|获悉|得知|获知|读到|发现|得到了消息|\b(?:saw|heard|learned|witnessed|discovered)\b/i;
+const observed = /偷听|听见|听到|听闻|看见|看到|目击|目睹|发现/;
+const witnessed = /亲眼|听说|获悉|得知|获知|读到|得到了消息|\b(?:saw|heard|learned|witnessed|discovered)\b/i;
 const disclosed = /转述|告知|告诉|透露|揭露|揭示|坦白|展示|报信|通报|传达|出示|说明了|\b(?:told|revealed|informed|explained)\b/i;
 const normalize = (text: string) => normalizeForIndex(text).replace(/[\s\p{P}]/gu, '');
 const terms = (text: string) => new Set(tokenize(normalizeForIndex(text)).filter(token => token.length >= 2));
@@ -36,18 +37,25 @@ const restricts = (edge: GraphEdge, actorId: string, event: EventNode) => edge.k
 
 function actorBackground(graph: ProjectedGraph, actorId: string, restrictions: Map<string, GraphEdge[]>, floorId: number) {
   const familiar = new Set<string>();
-  for (const event of graph.events.values()) {
-    if (event.floorId > floorId) continue;
-    if (!event.actorIds.includes(actorId) && !event.targetIds.includes(actorId)) continue;
-    // This excludes the secret itself as well as other events hidden from this actor.
-    if (restrictions.get(event.id)?.some(edge => restricts(edge, actorId, event))) continue;
-    for (const id of [...event.actorIds, ...event.targetIds]) familiar.add(id);
-  }
+  const knownEvents = new Set<string>(), backgroundEvents: EventNode[] = [];
   for (const edge of graph.edges.values()) {
     if (edge.sourceFloor > floorId || edge.validFromFloor > floorId) continue;
     if (['UNAWARE_OF', 'MISBELIEVES', 'CONCEALS'].includes(edge.kind)) continue;
-    if (edge.fromId === actorId) familiar.add(edge.toId);
+    if (edge.fromId === actorId) {
+      familiar.add(edge.toId);
+      if (edge.kind === 'KNOWS' && (edge.invalidAtFloor ?? Infinity) > floorId) knownEvents.add(edge.toId);
+    }
     if (edge.toId === actorId) familiar.add(edge.fromId);
+  }
+  for (const event of graph.events.values()) {
+    if (event.floorId > floorId) continue;
+    const actor = event.actorIds.includes(actorId), known = knownEvents.has(event.id);
+    if (!actor && !event.targetIds.includes(actorId) && !known) continue;
+    const restricted = restrictions.get(event.id)?.some(edge => restricts(edge, actorId, event));
+    // Contact with an entity does not imply access to the narrative of the encounter.
+    if (known || (actor && !restricted && (event.modality === 'FACT' || event.modality === 'BELIEF'))) backgroundEvents.push(event);
+    if (restricted) continue;
+    for (const id of [...event.actorIds, ...event.targetIds]) familiar.add(id);
   }
   const names = new Set<string>();
   for (const entity of graph.entities.values()) {
@@ -60,47 +68,123 @@ function actorBackground(graph: ProjectedGraph, actorId: string, restrictions: M
     for (const name of longestFirst) if (result.includes(name)) result = result.replaceAll(name, ' ');
     return result;
   };
-  return { familiar, strip };
+  const familiarTerms = new Set<string>();
+  for (const event of backgroundEvents) {
+    const scoped = knownEvents.has(event.id) ? event : actorEvent(event, actorId, graph, strip);
+    for (const term of distinctiveTerms(strip(content(scoped)))) familiarTerms.add(term);
+  }
+  return { familiar, familiarTerms, strip };
+}
+
+const compound = /^(?:[寒过秋初深入凛隆严暖立暮]冬|[春夏秋冬][季天日夜末]|冬至|[森树丛竹山密]林|林[荫地间木])$/;
+function eventMentions(event: EventNode, actorId: string, graph: ProjectedGraph) {
+  const actors = new Set([...event.actorIds, actorId]);
+  const names = [...new Set([...actors, ...event.targetIds])].flatMap(id => {
+    const entity = graph.entities.get(id);
+    return entity ? [entity.name, ...entity.aliases].map((name, rank) => ({ id, rank, name: normalizeForIndex(name.trim()) })) : [];
+  }).filter(item => item.name).sort((a, b) => b.name.length - a.name.length || a.rank - b.rank);
+  return (part: string) => {
+    const text = normalizeForIndex(part);
+    // NFKC can expand punctuation such as “…” before a name. Slice evidence at original offsets.
+    const offsets: number[] = [];
+    if (text.length !== part.length) {
+      for (const unit of part.matchAll(/.\p{M}*/gu)) {
+        const length = normalizeForIndex(unit[0]).length;
+        for (let i = 0; i < length; i++) offsets.push(unit.index!);
+      }
+      offsets.push(part.length);
+    }
+    const matches: { id: string; start: number; end: number }[] = [];
+    for (let start = 0; start < text.length;) {
+      const match = names.find(item => text.startsWith(item.name, start));
+      if (!match) { start++; continue; }
+      const end = start + match.name.length;
+      // Consume the entire surface, including targets, before considering a shorter alias.
+      const insideWord = match.name.length === 1 && (compound.test(text.slice(start - 1, end)) || compound.test(text.slice(start, end + 1)));
+      if (actors.has(match.id) && !insideWord) matches.push({ id: match.id, start: offsets[start] ?? start, end: offsets[end] ?? end });
+      start = end;
+    }
+    return matches;
+  };
+}
+
+const joint = /^(?:和|与|跟|同|及|、|一起|共同|一同|两人|二人|双方)$/;
+const introduction = /^(?:与此同时|此时此刻|随后|接着|然后|之后|此时|这时|同时|片刻后?|不久后?|次日|翌日|隔日|次晨|次晚|当晚|当日|当天|第二天|稍后|旋即|转瞬|须臾|顷刻|突然|忽然|立刻|马上|随即|于是|却|但是|但|而|然而|不过|只见|另一边)/;
+const objectLead = /^(?:把|将|对|向|给|朝|令|让|被|替|为|关于|有关|针对|堵截|偷拍|监视|跟踪|尾随|调查|隐瞒|瞒着|避开)/;
+function introducesSubject(gap: string): boolean {
+  while (gap) {
+    const lead = gap.match(introduction);
+    if (!lead) break;
+    gap = gap.slice(lead[0].length).trimStart();
+  }
+  return !gap || (!objectLead.test(gap) && /^[^\s，,：:；;—]{1,8}[的之里内外中旁前后时]$/.test(gap));
+}
+
+function actorClauses(text: string, actorId: string, mentions: ReturnType<typeof eventMentions>) {
+  const own: string[] = [], others: string[] = [];
+  let named = false;
+  for (const part of text.split(/[；;。\n]+/)) {
+    const actors = mentions(part);
+    if (actors.length) named = true;
+    let start = 0, first = 0, right = 0;
+    const attribute = (end: number, limit: number) => {
+      const clause = part.slice(start, end).trim();
+      if (!clause) return;
+      if (first === limit || actors[first].id === actorId) { own.push(clause); return; }
+      for (let i = first + 1; i < limit; i++) {
+        const subject = actors[i];
+        if (subject.id !== actorId) continue;
+        const prefix = part.slice(actors[i - 1].end, subject.start).trim();
+        const suffix = part.slice(subject.end, end).trim();
+        if (joint.test(prefix) || (!prefix && /^(?:一起|共同|一同|两人|二人|双方)/.test(suffix))) {
+          own.push(clause);
+          return;
+        }
+        const predicate = normalize(suffix.split(/[,，]/, 1)[0]);
+        if ((observed.test(prefix) || /拍下|拍到|录下|察觉/.test(prefix)) && predicate.length >= 2 && !predicate.startsWith('的')) {
+          others.push(part.slice(start, subject.start));
+          own.push(part.slice(subject.start, end));
+          return;
+        }
+      }
+      others.push(clause);
+    };
+    for (const separator of part.matchAll(/[:：]|—+|[,，]/g)) {
+      const index = separator.index!, next = index + separator[0].length;
+      while (right < actors.length && actors[right].start < index) right++;
+      if (first === right || right === actors.length || actors[first].id === actors[right].id) continue;
+      // Keep an introduction with its quote, and a subjectless continuation with its action.
+      const gap = part.slice(next, actors[right].start).trim();
+      if (/[,，]/.test(separator[0]) ? !introducesSubject(gap) : /[:：—,，]/.test(gap)) continue;
+      attribute(index, right);
+      start = next;
+      first = right;
+    }
+    attribute(part.length, actors.length);
+  }
+  return { own, others, named };
 }
 
 function actorEvent(event: EventNode, actorId: string, graph: ProjectedGraph, strip: (text: string) => string): EventNode {
   if (event.actorIds.length < 2) return event;
-  const clauses = event.atom.split(/[；;。\n]+/).map(part => part.trim()).filter(Boolean);
-  if (clauses.length < 2) return event;
-  const names = (id: string) => {
-    const entity = graph.entities.get(id);
-    return entity ? [entity.name, ...entity.aliases].map(name => normalizeForIndex(name.trim())).filter(Boolean) : [];
-  };
-  const ownNames = names(actorId), otherNames = event.actorIds.filter(id => id !== actorId).flatMap(names);
-  const own: string[] = [], others: string[] = [];
-  let hasExplicitOwn = false;
-  for (const part of clauses) {
-    const text = normalizeForIndex(part);
-    if (ownNames.some(name => text.includes(name))) {
-      hasExplicitOwn = true;
-      own.push(part);
-    } else if (otherNames.some(name => text.includes(name))) {
-      others.push(part);
-    } else {
-      own.push(part);
-    }
-  }
-  if (!hasExplicitOwn || !others.length) return event;
-
-  const atom = own.join('；');
+  const mentions = eventMentions(event, actorId, graph);
+  const { own, others } = actorClauses(event.atom, actorId, mentions);
+  const atom = others.length ? own.join('；') : event.atom;
   if (!event.verbatimQuotes.length) return { ...event, atom };
   const ownTerms = distinctiveTerms(strip(atom)), otherTerms = distinctiveTerms(strip(others.join('；')));
-  const verbatimQuotes = event.verbatimQuotes.filter(quote => {
-    const text = normalizeForIndex(quote);
-    if (ownNames.some(name => text.includes(name))) return true;
+  const verbatimQuotes = event.verbatimQuotes.flatMap(quote => {
+    const scoped = actorClauses(quote, actorId, mentions);
+    if (scoped.others.length) return scoped.own;
+    if (!others.length || scoped.named) return [quote];
+    if (!own.length) return [];
     const quoteTerms = distinctiveTerms(strip(quote));
-    return overlap(quoteTerms, otherTerms) <= overlap(quoteTerms, ownTerms);
+    return overlap(quoteTerms, otherTerms) <= overlap(quoteTerms, ownTerms) ? [quote] : [];
   });
   return { ...event, atom, verbatimQuotes };
 }
 
-function referencesSecret(secret: EventNode, event: EventNode, graph: ProjectedGraph, background: ReturnType<typeof actorBackground>): boolean {
-  const { familiar, strip } = background;
+function referencesSecret(secret: EventNode, event: EventNode, graph: ProjectedGraph, background: ReturnType<typeof actorBackground>): 'direct' | 'overlap' | false {
+  const { familiar, familiarTerms, strip } = background;
   // A narrative qualifier can describe a tentative guess, even when the extractor attached a quote.
   const tentative = uncertain.test(event.atom);
   const text = tentative ? event.atom : content(event);
@@ -111,7 +195,7 @@ function referencesSecret(secret: EventNode, event: EventNode, graph: ProjectedG
     if ([entity.name, ...entity.aliases].some(name => {
       const phrase = normalize(name);
       return phrase.length >= 3 && normalized.includes(phrase) && (event.targetIds.includes(id) || phrase.length >= 4);
-    })) return true;
+    })) return 'direct';
   }
   const stripped = strip(text), normalizedText = normalize(stripped);
   const source = new Set<string>();
@@ -120,13 +204,14 @@ function referencesSecret(secret: EventNode, event: EventNode, graph: ProjectedG
     if (Array.from(cleanNormalized).length < 5) continue;
     // An exact quoted code may have only one distinctive term. Never pool such weak fragments.
     if (tokens.size < (index === 0 ? 2 : 1)) continue;
-    if (normalizedText.includes(cleanNormalized)) return true;
-    if (tokens.size >= 2) for (const token of tokens) source.add(token);
+    if (normalizedText.includes(cleanNormalized)) return 'direct';
+    if (tokens.size >= 2) for (const token of tokens) if (!familiarTerms.has(token)) source.add(token);
   }
   if (tentative) return false;
-  const hits = overlap(source, distinctiveTerms(stripped));
+  const scopedTokens = distinctiveTerms(stripped), hits = overlap(source, scopedTokens);
   if (/[?？]/.test(text) && hits < 5) return false;
-  return hits >= 3 && (hits >= 5 || hits >= source.size * 0.45);
+  return hits >= 3 && (hits >= source.size * 0.45 || (hits >= 5 && hits >= Math.min(source.size, scopedTokens.size) * 0.35))
+    ? 'overlap' : false;
 }
 
 function sameDescription(a: string, b: string): boolean {
@@ -136,7 +221,7 @@ function sameDescription(a: string, b: string): boolean {
   return common >= 3 && 2 * common >= 0.8 * (left.size + right.size);
 }
 
-type Finding = Pick<ContinuityAlert, 'kind' | 'severity' | 'title' | 'summary' | 'evidence' |
+type Finding = Pick<ContinuityAlert, 'kind' | 'severity' | 'title' | 'summary' | 'evidence' | 'epistemicMatch' |
   'involvedEntityIds' | 'relatedEventIds' | 'relatedEdgeIds' | 'relatedCovenantId'>;
 
 export function auditFloorContinuity(input: ContinuityAuditInput): ContinuityAlert[] {
@@ -157,7 +242,7 @@ export function auditFloorContinuity(input: ContinuityAuditInput): ContinuityAle
   };
   const name = (id: string) => post.entities.get(id)?.name ?? pre.entities.get(id)?.name ?? id;
   const invalidated = new Set(delta.invalidateEdgeIds.map(item => item.edgeId));
-  const active = (edge: GraphEdge) => edge.invalidAtFloor === undefined && edge.validFromFloor <= floorId && edge.sourceFloor <= floorId;
+  const active = (edge: GraphEdge) => (edge.invalidAtFloor ?? Infinity) > floorId && edge.validFromFloor <= floorId && edge.sourceFloor <= floorId;
   const newEdges = delta.upsertEdges.filter(edge => active(edge) && !invalidated.has(edge.id));
   const priorRestrictions = new Map<string, GraphEdge[]>();
   const known = new Map<string, Set<string>>();
@@ -166,7 +251,10 @@ export function auditFloorContinuity(input: ContinuityAuditInput): ContinuityAle
     events.add(edge.toId);
     known.set(edge.fromId, events);
   };
-  for (const edge of pre.edges.values()) {
+  for (const projected of pre.edges.values()) {
+    // A grant ends the old restriction in the graph, but once knowledge expires the
+    // original restriction still identifies which secrets the auditor must check.
+    const edge = getEdgeBeforeAlertGrant(projected);
     if (!active(edge)) continue;
     if (edge.kind === 'KNOWS') addKnowledge(edge);
     else if (['UNAWARE_OF', 'MISBELIEVES', 'CONCEALS'].includes(edge.kind)) {
@@ -177,10 +265,24 @@ export function auditFloorContinuity(input: ContinuityAuditInput): ContinuityAle
   }
   for (const edge of newEdges) if (edge.kind === 'KNOWS') addKnowledge(edge);
 
+  const priorAlerts = (input.priorCovenants ?? covenants).alerts;
   const backgrounds = new Map<string, ReturnType<typeof actorBackground>>();
   for (const [secretId, restrictions] of priorRestrictions) {
     const secret = pre.events.get(secretId);
     if (!secret) continue;
+    const open = new Map<string, ContinuityAlert[]>(), dismissed = new Set<string>();
+    for (const alert of priorAlerts) {
+      if (alert.floorId >= floorId || alert.kind !== 'epistemic_leak' || alert.relatedEventIds[0] !== secretId) continue;
+      for (const actor of alert.involvedEntityIds) {
+        const canonical = resolveMergedEntityId(actor, pre.manualOverrides.mergedEntities);
+        if (alert.resolution === 'open') {
+          const prior = open.get(canonical) ?? [];
+          prior.push(alert);
+          open.set(canonical, prior);
+        }
+        if (alert.resolution === 'dismissed') dismissed.add(canonical);
+      }
+    }
     for (const event of delta.upsertEvents) {
       if (event.id === secretId) continue;
       for (const actor of event.actorIds) {
@@ -190,20 +292,32 @@ export function auditFloorContinuity(input: ContinuityAuditInput): ContinuityAle
         const background = backgrounds.get(actor) ?? actorBackground(pre, actor, priorRestrictions, floorId);
         backgrounds.set(actor, background);
         const scoped = actorEvent(event, actor, post, background.strip);
-        if (!referencesSecret(secret, scoped, pre, background)) continue;
+        const match = referencesSecret(secret, scoped, pre, background);
+        if (!match || (match === 'overlap' && (dismissed.has(actor) || open.has(actor)))) continue;
+        if (match === 'direct' && open.get(actor)?.some(alert => {
+          const previous = pre.events.get(alert.relatedEventIds[1]);
+          // A solo assertion adds attribution even if the same words appeared in a group scene.
+          if (previous && previous.actorIds.length > 1 && event.actorIds.length === 1) return false;
+          if (alert.epistemicMatch) return alert.epistemicMatch === 'direct';
+          // Older alerts have no match classification. Never count the quoted source as the actor's statement.
+          const prior = previous ? actorEvent(previous, actor, pre, background.strip)
+            : { ...scoped, atom: alert.evidence.split(' → ').at(-1)!, verbatimQuotes: [], targetIds: [] };
+          return referencesSecret(secret, prior, pre, background) === 'direct';
+        })) continue;
         const transition = delta.upsertEvents.some(other => {
           const attributed = other === event ? scoped
             : other.actorIds.includes(actor) ? actorEvent(other, actor, post, background.strip) : other;
           const text = content(attributed);
           if (uncertain.test(text) || /[?？]/.test(text)) return false;
-          const recipient = (other.targetIds.includes(actor) || (!other.actorIds.includes(actor) && text.includes(name(actor)))) && disclosed.test(text);
-          const witness = other.actorIds.includes(actor) && witnessed.test(text);
+          const recipient = disclosed.test(text) && (other.targetIds.includes(actor)
+            || (!other.actorIds.includes(actor) && eventMentions(other, actor, post)(text).some(match => match.id === actor)));
+          const witness = other.actorIds.includes(actor) && (observed.test(text) || witnessed.test(text));
           return (recipient || witness) && (other.targetIds.includes(secretId) || referencesSecret(secret, attributed, pre, background));
         });
         if (!transition) emit([actor, secretId, event.id], {
           kind: 'epistemic_leak', severity: 'high', title: '角色可能越权知情',
           summary: `${name(actor)}直接引用了尚未获知或曾误信的内容，本楼未见知情过渡。`,
-          evidence: `${content(secret)} → ${content(scoped)}`, involvedEntityIds: [actor],
+          evidence: `${content(secret)} → ${content(scoped)}`, epistemicMatch: match, involvedEntityIds: [actor],
           relatedEventIds: [secretId, event.id], relatedEdgeIds: evidence.map(edge => edge.id),
         });
       }

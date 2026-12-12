@@ -110,6 +110,7 @@ export interface ContinuityAlert {
   title: string;
   summary: string;
   evidence: string;
+  epistemicMatch?: 'direct' | 'overlap';
   involvedEntityIds: string[];
   relatedEventIds: string[];
   relatedEdgeIds?: string[];
@@ -180,7 +181,8 @@ export type CovenantAction =
   | { type: 'set_lifecycle'; id: string; lifecycle: CovenantLifecycle }
   | { type: 'upsert_participant'; id: string; participant: CovenantParticipantKnowledge }
   | { type: 'record_outcome'; update: CovenantDeltaUpdate }
-  | { type: 'resolve_alert'; alertId: string; resolution: ContinuityAlertResolution; note?: string };
+  | { type: 'resolve_alert'; alertId: string; resolution: ContinuityAlertResolution; note?: string }
+  | { type: 'resolve_alerts'; alertIds: string[]; resolution: ContinuityAlertResolution; note?: string };
 
 export interface ProjectedCovenantState {
   chatId: string;

@@ -53,7 +53,7 @@ function projectBranch(input: SwipeBranchDiffInput, path: SimulationSource[], ne
   }
   // This uses projectGraph and also trims imported future resolutions, invalidations and locks.
   const graph = projectGraphAsOfFloor(chatId, path, deltas, through, input.manualOverrides, {
-    currentProseHashes: hashes, preserveDeletions: true,
+    currentProseHashes: hashes, hiddenFloorIds: input.hiddenFloorIds, preserveDeletions: true,
     historical: input.activeFloorSwipes.some(source => source.floorId > input.floorId),
   });
   const projected = projectCovenants({ graph, deltas, activeFloorSwipes: path, manualOverrides: input.manualCovenantOverrides,

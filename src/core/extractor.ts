@@ -104,14 +104,14 @@ export function buildExtractionPrompt(input: ExtractionInput): LlmMessage[] {
 ①时间：对照 storyClock 判断本楼结束时是否推进，得出 timeMark 或省略；
 ②伏笔核对：若输入含 openLoops，逐条列出每条 eventId 并对照 currentProse 判定去留（核心悬念/危机/对峙/承诺已兑现、落幕或进入新阶段并由本楼新伏笔接管 -> resolved；违约/落空/失效 -> broken；仍未决 -> 保留）；
 ③实体：列出本楼持续角色/对象及复用的 entityRegistry id；
-④事件：收束本楼核心结果事件与模态；
+④事件：先按认知边界拆分同场景内知情范围不同的行动（如当事互动与偷拍/窃听/暗中监视/背后密报/当面隐瞒/单方筹划），再收束本楼核心结果事件与模态；
 ⑤边与失效：列出新增 STATE/因果/认知差边，以及需在 invalidateEdgeIds 过期的旧边 id。
 
 【执行规则】
-- 抽取与粒度：专注抽取 currentProse（含 pairedUserMessage）带来的新增结果、关系或立场转折、持久状态净变化、关键决策、秘密认知差与伏笔；用 previousProse 消解指代，将同一场景（日常/移动/战斗/对话/亲密/情绪）连续互动收束为 1 条结果事件。单楼常规 1~3 条事件，多个独立转折/承诺/认知变化时相应增加；纯铺垫或重复互动可输出 0~1 条或仅更新 STATE。
+- 抽取与粒度：专注抽取 currentProse（含 pairedUserMessage）带来的新增结果、关系或立场转折、持久状态净变化、关键决策、秘密认知差与伏笔；用 previousProse 消解指代，仅在知情角色集合一致时将同一场景（日常/移动/战斗/对话/亲密/情绪）连续互动收束为 1 条结果事件。认知边界优先于场景合并：同场景若存在信息不对称（偷拍、窃听、暗中尾随、背后密报、当面隐瞒、单方暗中筹划），拆分为「当事层事件」与「暗线层事件」两条独立事件并用 CAUSES/ENABLES 关联，暗线层事件的 actorIds 仅列实际知情执行者，情报汇报事件的 atom 聚焦汇报/密谋/指令本身而将当事人固有常态留在当事层。单楼常规 1~3 条事件，多个独立转折/承诺/认知变化时相应增加；纯铺垫或重复互动可输出 0~1 条或仅更新 STATE。
 - 模态与引文：已发生记 FACT，口头宣称记 CLAIM，主观判断记 BELIEF，未落地打算记 PLAN；pairedUserMessage 行动本楼落地记 FACT，筹划记 PLAN/BELIEF。verbatimQuotes 逐字摘自 currentProse${input.pairedUserMessage?.cleanedProse.trim() ? ' 或 pairedUserMessage.cleanedProse' : ''}，仅支撑关键承诺/反转/披露（每条 0~1 句，普通留空 []）；MVU 只读对照，冲突写 mvuDiscrepancy。salience：0.8~1.0 主线转折/持久状态/关键秘密伏笔，0.5~0.7 常规推进，0.4 以下并入结果事件。
 - 实体与时间：实体收录跨回合持续参与剧情的对象，已有对象复用 entityRegistry 的 id；实体 name 填唯一专有规范名，aliases 仅填唯一专有别称/字号（如“崇祯”“路易”“闯将”），多人共用的官职/头衔/泛称写进 summary 或边。事件自身保持无时间字段；回忆/倒叙在 atom 注明背景，时钟仅随本楼实际剧情向前走。顶层可选 timeMark：{"days":正整数,"slot":"晨|午|暮|夜","jump":"模糊大跨度","anchor":"纯历法日期"}，仅楼尾相对 storyClock 实际推进或首次确立时段/历法时输出，未推进省略，跨多时段记楼尾净推进；days 仅填相对 storyClock 新跨过的正整数天（次日填 1），开场首日及同日仅变时段（D3·晨→D3·午）只写 {"slot":"午"}，省略 days；anchor 仅首次确立或历法变更时填正文原样纯历法日期（如 "崇祯七年七月初六"），原样保留纪年体系，省略时钟前缀；未变省略。atom/openLoop 相对时间据当前时钟锚定。
-- 伏笔与关系边：跨楼待解的悬念/承诺/期限/危机在事件上写 openLoop（含具体 description 与可判定 triggerCondition），并严格按 thought ② 的核对结论填写 resolveLoopIds。状态/位置变迁连 STATE，因果连 CAUSES/ENABLES/FULFILLS/CONTRADICTS。UNAWARE_OF/MISBELIEVES/CONCEALS 连人物与事件，仅记楼尾仍成立的认知差（已向某方揭露的事实时，仅对仍蒙在鼓里的其他角色连 UNAWARE_OF；仍在继续隐瞒的秘密才连 CONCEALS）。KNOWS 仅在正文明确交代角色在场目击或获报并知晓完整事实时建立；异地/切视角段落（如 <平行世界>）仅对实际在场或获报角色建 KNOWS，其余按实际认知连 UNAWARE_OF 或留空。状态/位置变更或真相揭露/误解消除/隐瞒败露使 existingEdges 中旧边过期时，将对应旧边 id 填入 invalidateEdgeIds（格式 {"edgeId":"旧边id"}），以时间区间保留历史。
+- 伏笔与关系边：跨楼待解的悬念/承诺/期限/危机在事件上写 openLoop（含具体 description 与可判定 triggerCondition），并严格按 thought ② 的核对结论填写 resolveLoopIds。状态/位置变迁连 STATE，因果连 CAUSES/ENABLES/FULFILLS/CONTRADICTS。UNAWARE_OF/MISBELIEVES/CONCEALS 连人物与事件，仅记楼尾仍成立的认知差（已向某方揭露的事实时，仅对仍蒙在鼓里的其他角色连 UNAWARE_OF；仍在继续隐瞒的秘密才连 CONCEALS）。KNOWS 仅在正文明确交代角色在场目击或获报并知晓完整事实时建立；若角色仅知晓某段剧情的局部，先将事件按知情范围拆分为独立事件再分别连 KNOWS 与 UNAWARE_OF/CONCEALS，保持每条事件知情集合单一；异地/切视角段落（如 <平行世界>）仅对实际在场或获报角色建 KNOWS，其余按实际认知连 UNAWARE_OF 或留空。状态/位置变更或真相揭露/误解消除/隐瞒败露使 existingEdges 中旧边过期时，将对应旧边 id 填入 invalidateEdgeIds（格式 {"edgeId":"旧边id"}），以时间区间保留历史。
 
 结构：{"thought":"①时间... ②伏笔核对... ③实体... ④事件... ⑤边与失效...","entities":[{"id":"临时/已有ID","name":"专有规范名","kind":"character|item|location|faction|concept","aliases":[],"summary":"核心特征"}],"events":[{"id":"临时ID","modality":"FACT|CLAIM|BELIEF|PLAN","actorIds":[],"targetIds":[],"atom":"指代消解后结果事件","causalNotes":"动机/条件/结果","sceneTag":"场景","verbatimQuotes":[],"openLoop":{"id":"临时ID","description":"伏笔","triggerCondition":"回收条件","status":"open"},"salience":0.8,"mvuDiffNotes":[],"mvuDiscrepancy":"可选冲突"}],"edges":[{"id":"临时ID","kind":"STATE|CAUSES|ENABLES|FULFILLS|CONTRADICTS|KNOWS|UNAWARE_OF|MISBELIEVES|CONCEALS|SYNONYM","fromId":"节点ID","toId":"节点ID","label":"紧凑关系","detail":"可选细节","weight":1}],"invalidateEdgeIds":[{"edgeId":"边ID"}],"resolveLoopIds":[{"eventId":"事件ID","status":"resolved|broken"}]}
 可选事件字段：retrievalCues:{"version":1,"concepts":[],"searchAliases":[],"implicitCues":[],"contextHint":""}（仅作检索线索，非事实陈述；前三类各最多5条，contextHint简短提示，无需要时省略）。
@@ -513,6 +513,12 @@ export function createFloorDelta(input: ExtractionInput, raw: string, previousDe
     const old = previous?.upsertEdges.find(edge => !usedEdges.has(edge.id) && edge.kind === value.kind && edge.fromId === fromId && edge.toId === toId && edge.label === label);
     const id = old?.id ?? freshId('R', [value.kind, fromId, toId, label]); usedEdges.add(id);
     return { id, kind: value.kind, fromId, toId, label, ...(typeof value.detail === 'string' ? { detail: value.detail } : {}), validFromFloor: input.floorId, sourceFloor: input.floorId, sourceSwipeId: input.swipeId, weight: typeof value.weight === 'number' && Number.isFinite(value.weight) ? Math.max(0, value.weight) : 1 };
+  });
+  const pair = (edge: GraphEdge) => JSON.stringify([edge.fromId, edge.toId]);
+  const knownPairs = new Set(edges.filter(edge => edge.kind === 'KNOWS').map(pair));
+  const conflicts = edges.filter(edge => (edge.kind === 'UNAWARE_OF' || edge.kind === 'MISBELIEVES') && knownPairs.has(pair(edge)));
+  if (conflicts.length) logger.log('warn', 'extract', '同楼认知边冲突：同一角色对同一事件同时存在 KNOWS 与 UNAWARE_OF/MISBELIEVES', {
+    floorId: input.floorId, swipeId: input.swipeId, conflicts: conflicts.map(({ fromId, toId, kind }) => ({ fromId, toId, kind })),
   });
   const mergedEntities = new Map<string, EntityNode>();
   for (const entity of entities) {

@@ -15,6 +15,7 @@ function assertFloor(floor: number): void {
  */
 function scopeOverrides(overrides: ManualGraphOverrides, floor: number, historical: boolean, preserveDeletions = false): ManualGraphOverrides {
   const scoped = structuredClone(overrides);
+  if (scoped.alertKnowledgeGrants) scoped.alertKnowledgeGrants = scoped.alertKnowledgeGrants.filter(grant => !grant.edge || grant.edge.sourceFloor <= floor);
   scoped.floorTimeMarks = Object.fromEntries(Object.entries(scoped.floorTimeMarks ?? {}).filter(([key]) => Number(key.split(':')[0]) <= floor));
   if (scoped.deletedEventPaths) {
     if (!historical || preserveDeletions) scoped.deletedEventPaths = scoped.deletedEventPaths.filter(key => Number(key.split(':')[0]) <= floor);
@@ -63,8 +64,23 @@ export function projectGraphAsOfFloor(
   assertFloor(asOfFloor);
   const { historical: requestedHistorical, preserveDeletions, ...projectionOptions } = options;
   const historical = requestedHistorical ?? (activeFloorSwipes.some(path => path.floorId > asOfFloor) || deltas.some(delta => delta.chatId === chatId && delta.floorId > asOfFloor));
+  if (manualOverrides.alertKnowledgeGrants?.length) {
+    // A future decision still depends on the text of that Swipe. Never replay the future nodes.
+    const later = new Map<string, FloorDelta>();
+    for (const delta of deltas) {
+      if (delta.chatId !== chatId || delta.floorId <= asOfFloor) continue;
+      const key = `${delta.floorId}:${delta.swipeId}`;
+      if ((later.get(key)?.extractedAt ?? -Infinity) <= delta.extractedAt) later.set(key, delta);
+    }
+    if (later.size) {
+      const hashes = new Map(options.branchDeltaHashes);
+      for (const [key, delta] of later) hashes.set(key, delta.proseHash);
+      projectionOptions.branchDeltaHashes = hashes;
+    }
+  }
   const graph = projectGraph(chatId, activeFloorSwipes.filter(path => path.floorId <= asOfFloor), deltas.filter(delta => delta.floorId <= asOfFloor),
-    scopeOverrides(manualOverrides, asOfFloor, historical, preserveDeletions), projectionOptions);
+    scopeOverrides(manualOverrides, asOfFloor, historical, preserveDeletions),
+    { ...projectionOptions, branchFloorSwipes: projectionOptions.branchFloorSwipes ?? activeFloorSwipes });
   // Imported deltas may already carry later invalidation / resolution metadata.
   return sliceNodes(graph, asOfFloor, {
     historical,
@@ -92,6 +108,8 @@ function sliceNodes(
     ...omitted(graph.manualOverrides.edgePatches, overrides.edgePatches),
     ...omitted(graph.manualOverrides.lockedSnapshots?.edges ?? {}, overrides.lockedSnapshots?.edges ?? {})]);
   const source = getProjectionSource(graph);
+  // Scoped decisions already resolved these edges during replay, including branch-local revocations.
+  for (const id of unsafeEdges) if (source?.activeAlertGrants?.has(id)) unsafeEdges.delete(id);
   const paths = graph.activeFloorSwipes.filter(path => path.floorId <= floor);
   const floorProseHashes = graph.floorProseHashes
     ? new Map([...graph.floorProseHashes].filter(([id]) => id <= floor))
@@ -147,7 +165,9 @@ function sliceNodes(
 }
 
 /** Exact replay when runtime provenance exists; conservative redaction otherwise. */
-export function sliceProjectedGraphAsOfFloor(graph: ProjectedGraph, asOfFloor: number, options: { historical?: boolean; preserveDeletions?: boolean } = {}): ProjectedGraph {
+export function sliceProjectedGraphAsOfFloor(graph: ProjectedGraph, asOfFloor: number, options: {
+  historical?: boolean; preserveDeletions?: boolean; hiddenFloorIds?: ReadonlySet<number>;
+} = {}): ProjectedGraph {
   assertFloor(asOfFloor);
   const source = getProjectionSource(graph);
   return source

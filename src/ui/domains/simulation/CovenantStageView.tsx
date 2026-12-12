@@ -40,6 +40,7 @@ import { getHostContext } from '../../../st/hostBridge';
 import {
   isCovenantStageEnabledForChat,
   type ContinuityAlert,
+  type ContinuityAlertKind,
   type ContinuityAlertResolution,
   type ContinuityAlertSeverity,
   type CovenantDraftInput,
@@ -96,6 +97,7 @@ interface CovenantStageViewProps {
 type ManualCovenantLifecycle = Exclude<CovenantLifecycle, 'awaiting_response'>;
 
 const COVENANT_KINDS = Object.keys(COVENANT_KIND_LABELS) as CovenantKind[];
+const ALERT_KINDS = Object.keys(ALERT_KIND_LABELS) as ContinuityAlertKind[];
 const MANUAL_COVENANT_LIFECYCLES = (
   Object.keys(COVENANT_LIFECYCLE_LABELS) as CovenantLifecycle[]
 ).filter((lc): lc is ManualCovenantLifecycle => lc !== 'awaiting_response');
@@ -250,8 +252,16 @@ export function CovenantStageView({
   const [createOpen, setCreateOpen] = useState(false);
   const createDrawerSessionRef = useRef(0);
   const currentExpectedBranch = useMemo(
-    () => state.chronicle.map((item) => ({ floorId: item.floorId, swipeId: item.swipeId })),
-    [state.chronicle],
+    () =>
+      state.chronicle.map((item) => {
+        const proseHash = graph?.floorProseHashes?.get(item.floorId);
+        return {
+          floorId: item.floorId,
+          swipeId: item.swipeId,
+          ...(proseHash !== undefined ? { proseHash } : {}),
+        };
+      }),
+    [state.chronicle, graph?.floorProseHashes],
   );
   const openCreateDrawer = () => {
     createDrawerSessionRef.current += 1;
@@ -315,6 +325,7 @@ export function CovenantStageView({
 
   // Panel 3: Continuity Sentinel state
   const [sentinelFilter, setSentinelFilter] = useState<'open' | 'all'>('open');
+  const [sentinelKindFilter, setSentinelKindFilter] = useState<'all' | ContinuityAlertKind>('all');
   const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
   const [alertNoteDraft, setAlertNoteDraft] = useState('');
 
@@ -427,6 +438,7 @@ export function CovenantStageView({
     setPreviewingStage(false);
     setStagePromptOpen(false);
     setCopiedStage(false);
+    setSentinelKindFilter('all');
     setSelectedAlertId(null);
     setAlertNoteDraft('');
     setComputingDiff(false);
@@ -458,6 +470,7 @@ export function CovenantStageView({
     setConfirmResetOpen(false);
     setStagePromptOpen(false);
     setPreviewingStage(false);
+    setSentinelKindFilter('all');
     setSelectedAlertId(null);
     setAlertNoteDraft('');
     setComputingDiff(false);
@@ -529,9 +542,40 @@ export function CovenantStageView({
 
   const openAlerts = useMemo(() => alerts.filter((a) => a.resolution === 'open'), [alerts]);
 
+  const sentinelStatusAlerts = useMemo(
+    () => (sentinelFilter === 'open' ? openAlerts : alerts),
+    [alerts, openAlerts, sentinelFilter],
+  );
+
+  const sentinelKindOptions = useMemo(() => {
+    const counts = new Map<ContinuityAlertKind, number>();
+    for (const alert of sentinelStatusAlerts) {
+      counts.set(alert.kind, (counts.get(alert.kind) ?? 0) + 1);
+    }
+    return ALERT_KINDS.filter((kind) => (counts.get(kind) ?? 0) > 0).map((kind) => ({
+      kind,
+      count: counts.get(kind)!,
+    }));
+  }, [sentinelStatusAlerts]);
+
+  const showSentinelKindFilter =
+    sentinelStatusAlerts.length > 0 &&
+    (sentinelKindOptions.length >= 2 ||
+      sentinelKindOptions.some((opt) => opt.kind === 'epistemic_leak'));
+
+  const effectiveSentinelKindFilter: 'all' | ContinuityAlertKind =
+    sentinelKindFilter !== 'all' &&
+    showSentinelKindFilter &&
+    sentinelKindOptions.some((opt) => opt.kind === sentinelKindFilter)
+      ? sentinelKindFilter
+      : 'all';
+
   const sortedAlerts = useMemo(() => {
     const sevOrder: Record<ContinuityAlertSeverity, number> = { high: 0, medium: 1, low: 2 };
-    const source = sentinelFilter === 'open' ? openAlerts : alerts;
+    const source =
+      effectiveSentinelKindFilter === 'all'
+        ? sentinelStatusAlerts
+        : sentinelStatusAlerts.filter((a) => a.kind === effectiveSentinelKindFilter);
     return [...source].sort((a, b) => {
       const ao = a.resolution === 'open' ? 0 : 1;
       const bo = b.resolution === 'open' ? 0 : 1;
@@ -541,7 +585,12 @@ export function CovenantStageView({
       }
       return b.floorId - a.floorId || b.createdAt - a.createdAt;
     });
-  }, [alerts, openAlerts, sentinelFilter]);
+  }, [sentinelStatusAlerts, effectiveSentinelKindFilter]);
+
+  const visibleOpenAlerts = useMemo(
+    () => sortedAlerts.filter((a) => a.resolution === 'open'),
+    [sortedAlerts],
+  );
 
   const alertSeverityCounts = useMemo(() => {
     let high = 0;
@@ -620,6 +669,15 @@ export function CovenantStageView({
       setAlertNoteDraft('');
     }
   }, [alerts, selectedAlertId]);
+
+  useEffect(() => {
+    if (
+      sentinelKindFilter !== 'all' &&
+      (!showSentinelKindFilter || !sentinelKindOptions.some((opt) => opt.kind === sentinelKindFilter))
+    ) {
+      setSentinelKindFilter('all');
+    }
+  }, [sentinelKindFilter, sentinelKindOptions, showSentinelKindFilter]);
 
   const diffReport =
     diffReportState &&
@@ -943,8 +1001,20 @@ export function CovenantStageView({
   ) => {
     if (!controller.resolveContinuityAlert) return;
     const trimmedNote = note !== undefined ? note.trim() || undefined : undefined;
+    const expectedBranch = currentExpectedBranch;
     void runAction(`alert:${alert.id}`, () =>
-      controller.resolveContinuityAlert!(alert.id, resolution, trimmedNote),
+      controller.resolveContinuityAlert!(alert.id, resolution, trimmedNote, { expectedBranch }),
+    );
+  };
+
+  const handleBatchDismissAlerts = () => {
+    if (!controller.resolveContinuityAlerts || visibleOpenAlerts.length === 0 || busyKey !== null) {
+      return;
+    }
+    const targetIds = visibleOpenAlerts.map((a) => a.id);
+    const expectedBranch = currentExpectedBranch;
+    void runAction('alerts:batch-dismiss', () =>
+      controller.resolveContinuityAlerts!(targetIds, 'dismissed', undefined, { expectedBranch }),
     );
   };
 
@@ -1753,25 +1823,49 @@ export function CovenantStageView({
          ==================================================================== */}
       {activePanel === 'sentinel' && (
         <div class="mg-col" style={{ gap: '12px' }}>
-          <div class="mg-sim-action-bar">
-            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                class={`mg-chip ${sentinelFilter === 'open' ? 'mg-chip--active' : ''}`}
-                onClick={() => setSentinelFilter('open')}
-              >
-                仅待裁决 ({openAlerts.length})
-              </button>
-              <button
-                type="button"
-                class={`mg-chip ${sentinelFilter === 'all' ? 'mg-chip--active' : ''}`}
-                onClick={() => setSentinelFilter('all')}
-              >
-                全部告警 ({alerts.length})
-              </button>
+          <div class="mg-sim-action-bar mg-sim-filter-bar--stacked">
+            <div class="mg-sim-filter-groups">
+              <div class="mg-sim-filter-row">
+                <button
+                  type="button"
+                  class={`mg-chip ${sentinelFilter === 'open' ? 'mg-chip--active' : ''}`}
+                  onClick={() => setSentinelFilter('open')}
+                >
+                  仅待裁决 ({openAlerts.length})
+                </button>
+                <button
+                  type="button"
+                  class={`mg-chip ${sentinelFilter === 'all' ? 'mg-chip--active' : ''}`}
+                  onClick={() => setSentinelFilter('all')}
+                >
+                  全部告警 ({alerts.length})
+                </button>
+              </div>
+
+              {showSentinelKindFilter && (
+                <div class="mg-sim-filter-row">
+                  <button
+                    type="button"
+                    class={`mg-chip ${effectiveSentinelKindFilter === 'all' ? 'mg-chip--active' : ''}`}
+                    onClick={() => setSentinelKindFilter('all')}
+                  >
+                    全部类型
+                  </button>
+                  {sentinelKindOptions.map(({ kind, count }) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      class={`mg-chip ${effectiveSentinelKindFilter === kind ? 'mg-chip--active' : ''}`}
+                      onClick={() => setSentinelKindFilter(kind)}
+                    >
+                      {ALERT_KIND_LABELS[kind]} ({count})
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+            <div class="mg-row" style={{ gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
               <span class="mg-badge mg-badge--danger mg-mono">
                 高危 {alertSeverityCounts.high}
               </span>
@@ -1781,6 +1875,17 @@ export function CovenantStageView({
               <span class="mg-badge mg-badge--entity mg-mono">
                 低危 {alertSeverityCounts.low}
               </span>
+              {visibleOpenAlerts.length > 0 && controller.resolveContinuityAlerts && (
+                <button
+                  type="button"
+                  class="mg-btn mg-btn--xs"
+                  disabled={busyKey !== null}
+                  onClick={handleBatchDismissAlerts}
+                >
+                  {busyKey === 'alerts:batch-dismiss' && <Loader2 size={11} class="mg-spin" />}
+                  批量忽略当前 ({visibleOpenAlerts.length})
+                </button>
+              )}
             </div>
           </div>
 
@@ -1819,7 +1924,7 @@ export function CovenantStageView({
           ) : (
             <div class="mg-col" style={{ gap: '8px' }}>
               {sortedAlerts.map((alert) => {
-                const isBusy = busyKey === `alert:${alert.id}`;
+                const isBusy = busyKey === `alert:${alert.id}` || busyKey === 'alerts:batch-dismiss';
                 const isOpen = alert.resolution === 'open';
 
                 return (
@@ -3306,7 +3411,7 @@ export function CovenantStageView({
                   <button
                     type="button"
                     class="mg-btn mg-btn--xs"
-                    disabled={busyKey === `alert:${selectedAlert.id}`}
+                    disabled={busyKey === `alert:${selectedAlert.id}` || busyKey === 'alerts:batch-dismiss'}
                     onClick={() =>
                       handleResolveAlert(selectedAlert, 'marked_guess', alertNoteDraft)
                     }
@@ -3316,17 +3421,19 @@ export function CovenantStageView({
                   <button
                     type="button"
                     class="mg-btn mg-btn--xs"
-                    disabled={busyKey === `alert:${selectedAlert.id}`}
+                    disabled={busyKey === `alert:${selectedAlert.id}` || busyKey === 'alerts:batch-dismiss'}
                     onClick={() =>
                       handleResolveAlert(selectedAlert, 'confirmed_retcon', alertNoteDraft)
                     }
                   >
-                    确认为新设定
+                    {selectedAlert.kind === 'epistemic_leak'
+                      ? '确认已知情（同步图谱）'
+                      : '确认为新设定'}
                   </button>
                   <button
                     type="button"
                     class="mg-btn mg-btn--xs mg-btn--primary"
-                    disabled={busyKey === `alert:${selectedAlert.id}`}
+                    disabled={busyKey === `alert:${selectedAlert.id}` || busyKey === 'alerts:batch-dismiss'}
                     onClick={() => handleResolveAlert(selectedAlert, 'resolved', alertNoteDraft)}
                   >
                     已手动修正
@@ -3334,7 +3441,7 @@ export function CovenantStageView({
                   <button
                     type="button"
                     class="mg-btn mg-btn--xs mg-btn--ghost"
-                    disabled={busyKey === `alert:${selectedAlert.id}`}
+                    disabled={busyKey === `alert:${selectedAlert.id}` || busyKey === 'alerts:batch-dismiss'}
                     onClick={() => handleResolveAlert(selectedAlert, 'dismissed', alertNoteDraft)}
                   >
                     忽略误报
@@ -3412,6 +3519,14 @@ export function CovenantStageView({
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {selectedAlert.kind === 'epistemic_leak' && selectedAlert.resolution === 'open' && (
+              <div class="mg-alert mg-alert--info">
+                <span>
+                  「确认已知情」会从 #{selectedAlert.floorId} 楼起补建知情边并结束旧不知情/误信边；「忽略误报」会抑制同一秘密的重复告警。
+                </span>
               </div>
             )}
 
